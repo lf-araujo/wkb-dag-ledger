@@ -1,0 +1,16 @@
+#+TITLE: wkb-dag-ledger
+
+The citation DAG: a serverless ledger for scientific publishing, reviewed over the collab channel.
+
+A package for [[https://github.com/lf-araujo/wkbenchless][wkbenchless]]. Install it from the editor with
+=M-x package-install= (or =wkbenchless ctl package-install wkb-dag-ledger=).
+It requires: wkb-collab (installed with it).
+
+* What it does
+The citation DAG: papers are nodes, citations are edges, and a paper is
+committed after three reviewers accept it. Citations come from the paper's
+=.bib= file. Reviews travel over wkb-collab's channel. Verbs: =dag-init=,
+=dag-import=, =dag-submit=, =dag-review=, =dag-status=, =dag-pending=,
+=dag-citedby=, =dag-bib=, =dag-sync=.
+
+The paper describing it, and the task list, is in =docs/dag-paper-outline.org=.

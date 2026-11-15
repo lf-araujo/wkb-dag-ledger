@@ -1,0 +1,8 @@
+{
+  "name": "wkb-dag-ledger",
+  "version": "0.1.0",
+  "description": "The citation DAG: a serverless ledger for scientific publishing, reviewed over the collab channel",
+  "kind": "native",
+  "entry": "dag_ledger.nim",
+  "requires": ["wkb-collab"]
+}
