@@ -662,11 +662,11 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [7/18]
+* Tasks: workflow alignment [9/18]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
-- [-] Candidacy query: =GET /candidacies?key== answers with each paper, its seed, candidates and ring, enough to ring-sign without the full ledger; still to do: clients (editor inbox, Cartouche) fetching those papers at once
+- [X] Candidacy query: =GET /candidacies?key== answers with each paper, its seed, candidates, ring and Word copy; Cartouche asks every minute and ring-signs from the answer, without the full ledger (the editor inbox is its own task)
 - [ ] Archives agreeing on one order: today one archive takes posts and others =--follow= it; several independent archives taking posts would need an ordering rule
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
@@ -679,7 +679,7 @@ results follow from the code and data/. That is §4.
 - [ ] Pay reviews unlinkably: anonymous reviewers' share now goes to a common pool (=pool:reviews=); blind tokens to redeem it are still to do
 - [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
 - [ ] Archive peers: full ledger, derived state, published state root
-- [ ] Push the paper to every candidate with the request (no on-demand fetch while under review)
+- [X] Every candidate gets the paper at once: =dag-submit= stores the reviewers' Word copy (the otd-export .docx) on the archives, and Cartouche downloads it as soon as the candidacy appears, whether or not the reviewer takes it up
 - [ ] Paper outline §5 and §7: reviews travel through archive peers and the DAG, not Tox; reviewer discovery is the rule-based draw; drop "Tox as the review channel" from the novelties
 
 * Tasks: later — review app (Cartouche) [1/8]
@@ -687,7 +687,7 @@ results follow from the code and data/. That is §4.
 - [ ] Review form as docx content controls; request match (paper hash, round) as a custom property identical for all candidates; =otd-export= writes them, =otd-import= reads them into the review record
 - [X] Window (Cartouche): two stacked piles; double-click opens the working copy in Word; drag down returns it (store and window in =fastsem/cartouche=)
 - [ ] On return: match, import, check required fields, confirm, sign, route
-- [ ] Routing: co-author reviews signed and returned to the author; peer reviews ring-signed and sent to the DAG
+- [-] Routing: peer reviews ring-signed and sent to the DAG through the archives (done); co-author reviews back to the author through the mailbox (needs =request-review=)
 - [ ] Identity: key pair created and held by the app, linked to ORCID (OAuth statement or fingerprint on the public record); recovery and revocation
 - [ ] Strip author metadata (document properties, change and comment authors) before a peer review is signed
 - [ ] Status: item states in the reviewed pile; archive agreement and online state in the status bar
