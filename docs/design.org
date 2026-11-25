@@ -35,8 +35,9 @@ tools.
    rounds. Co-author review is identified: everyone knows who said what.
 3. *Sign-off* — each co-author approves a specific content hash. This
    is /authorship consent/: at present anyone can put anyone in
-   =#+AUTHOR= and send them coins. =dag-submit= should require every
-   listed author's sign-off on the hash being submitted.
+   =#+AUTHOR= and send them coins. =dag-submit= requires every listed
+   author's sign-off on the paper id being submitted, which covers the
+   content hash: any later edit voids the sign-offs.
 4. *Submit* — the signed-off hash enters =pending=, paying the fee.
 5. *Reviewer assignment, by rule* — from submission on, the author has no
    say in who reviews. A deterministic rule, seeded by the paper hash,
@@ -257,7 +258,7 @@ Names to settle; the split follows the package boundary.
 | =inbox=                   | wkb-dag-ledger | Open the request picker (candidacies + mailbox)  |
 | =archives=                | wkb-dag-ledger | List / add the archive peers this client uses     |
 | =request-review=          | wkb-dag-ledger | Ask the co-authors (stage 2), new round each time |
-| =signoff=                 | wkb-dag-ledger | Approve the current content hash (stage 3)        |
+| =dag-signoff=             | wkb-dag-ledger | Approve the current content hash (stage 3)        |
 | =dag-submit=              | wkb-dag-ledger | Now requires all sign-offs; starts stage 5        |
 | =dag-candidates=          | wkb-dag-ledger | Show (and verify) the candidate set of a paper    |
 | =dag-review=              | wkb-dag-ledger | Answer a review request; signed with the ring, no reviewer id |
@@ -628,14 +629,15 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [3/16]
+* Tasks: workflow alignment [4/17]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
 - [ ] Candidacy query: a light peer finds the candidate sets it is in and fetches those papers at once
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
-- [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; sign-off on a content hash; =dag-submit= requires all sign-offs
+- [X] Sign-off: the paper id covers a content hash of the manuscript text; each co-author signs that id (=dag-signoff=, or Cartouche's "Sign off" on return); on a =--signed= ledger =submit= refuses until every author has signed this exact version. Tests written, not yet run
+- [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; the last round asks for sign-off on the version sent
 - [ ] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw on timeout; =dag-candidates= verifies it
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
 - [ ] Anonymous reviews: linkable ring signatures over the candidate set; one review per link tag; same tag across revision rounds

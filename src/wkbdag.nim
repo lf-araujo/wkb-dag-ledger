@@ -45,9 +45,18 @@ type
   Paper* = object
     id*: PaperId              ## hash of title + authors + citations
     title*: string
-    authors*: seq[string]     ## Tox IDs (the identity system)
+    authors*: seq[string]     ## identities: key ids, or names for unsigned ledgers
     citations*: seq[Citation]
     fee*: int                 ## coins burned to register
+    content*: string          ## hash of the manuscript text ("" for imports)
+
+  SignOff* = object
+    ## A co-author's consent: "I am an author of this paper, as it stands".
+    ## The paper id covers title, authors, citations and content hash, so
+    ## a sign-off is void once any of them changes.
+    paperId*: PaperId
+    signer*: string           ## key id of the co-author
+    signature*: string        ## hex, by signer over `signoffText`
 
   ReviewVerdict* = enum rvAccept, rvReject, rvSendBack, rvAbstain
 
@@ -95,26 +104,35 @@ type
     founders*: seq[string]               ## genesis members (reviewing stake)
     edges*: seq[StatusEdge]              ## status edges, in issue order
     declarations*: Table[string, Declaration]  ## key id -> ORCID declaration
-    requireSignatures*: bool             ## reviews must be signed by a declared key
+    requireSignatures*: bool             ## reviews and sign-offs must be signed
+                                         ## by declared keys
+    signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
-                citations: seq[Citation]): PaperId =
+                citations: seq[Citation]; content = ""): PaperId =
   ## A deterministic, self-certifying ID: the same content always hashes
-  ## to the same ID, so peers independently verify identity.
-  var content = title & "\n"
-  for a in authors: content.add a & "\n"
-  for c in citations: content.add c.paperId & "\n"
-  let h = secureHash(content)
-  $h
+  ## to the same ID, so peers independently verify identity. The content
+  ## hash enters only when present, so papers without one keep their IDs.
+  var text = title & "\n"
+  for a in authors: text.add a & "\n"
+  for c in citations: text.add c.paperId & "\n"
+  if content.len > 0: text.add "content " & content & "\n"
+  $secureHash(text)
+
+proc contentHash*(manuscript: string): string =
+  ## The content hash of a manuscript's text (what co-authors sign off).
+  $secureHash(manuscript)
 
 proc makePaper*(title: string; authors: seq[string];
                 citations: seq[Citation];
-                fee = defaultFee): Paper =
+                fee = defaultFee; content = ""): Paper =
   ## Build a Paper with its self-certifying ID (the hash covers title +
-  ## authors + citations, so the same content always yields the same node).
-  Paper(id: paperHash(title, authors, citations),
-        title: title, authors: authors, citations: citations, fee: fee)
+  ## authors + citations + content hash, so the same content always yields
+  ## the same node).
+  Paper(id: paperHash(title, authors, citations, content),
+        title: title, authors: authors, citations: citations, fee: fee,
+        content: content)
 
 # -- validation ---------------------------------------------------------------
 proc validate*(l: Ledger; p: Paper): string =
@@ -141,12 +159,48 @@ proc citedBy*(l: Ledger; id: PaperId): seq[PaperId] =
     if p.citations.anyIt(it.paperId == id):
       result.add pid
 
+# -- co-author sign-off --------------------------------------------------------
+proc signoffText*(s: SignOff): string =
+  ## The exact bytes a sign-off signs.
+  "wkb-dag signoff\npaper " & s.paperId & "\nsigner " & s.signer
+
+proc signSignoff*(id: Identity; paperId: PaperId): SignOff =
+  ## `id`'s consent to be an author of `paperId`.
+  result = SignOff(paperId: paperId, signer: id.keyId)
+  result.signature = id.sign(result.signoffText)
+
+proc recordSignoff*(l: var Ledger; s: SignOff) =
+  ## Record a co-author's sign-off. It must verify against the signer's
+  ## key; with `requireSignatures`, that key must also be declared. A
+  ## repeated sign-off is ignored. Sign-offs are recorded before the paper
+  ## is submitted: they name a paper id, not a pending registration.
+  if not verify(s.signer, s.signoffText, s.signature):
+    raise newException(LedgerError, "sign-off signature does not verify")
+  if l.requireSignatures and not l.declarations.hasKey(s.signer):
+    raise newException(LedgerError, "sign-off key is not declared: " & s.signer)
+  var list = l.signoffs.getOrDefault(s.paperId)
+  if list.anyIt(it.signer == s.signer): return
+  list.add s
+  l.signoffs[s.paperId] = list
+
+proc missingSignoffs*(l: Ledger; p: Paper): seq[string] =
+  ## Authors of `p` without a sign-off on its id. An author written as a
+  ## name (no declared key) can never sign, so is always missing.
+  let have = l.signoffs.getOrDefault(p.id)
+  for a in p.authors:
+    if not have.anyIt(it.signer == a): result.add a
+
 # -- registration lifecycle ---------------------------------------------------
 proc submit*(l: var Ledger; p: Paper) =
   ## Queue a paper for review. Raises LedgerError if it does not validate
-  ## (empty fields, unregistered citations, duplicate ID, ...).
+  ## (empty fields, unregistered citations, duplicate ID, ...), or, with
+  ## `requireSignatures`, if any author has not signed off on this id.
   let err = l.validate(p)
   if err.len > 0: raise newException(LedgerError, err)
+  if l.requireSignatures:
+    let missing = l.missingSignoffs(p)
+    if missing.len > 0:
+      raise newException(LedgerError, "missing sign-off from " & missing.join(", "))
   l.pending.add Registration(paper: p)
 
 proc hasStake*(l: Ledger; identity: string): bool =

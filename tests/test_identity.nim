@@ -99,6 +99,55 @@ block:
   except LedgerError:
     check "unsigned review refused", true
 
+# -- co-author sign-off ----------------------------------------------------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let bob = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(1000, @[alice.keyId, bob.keyId])
+  l.requireSignatures = true
+  l.recordDeclaration(alice.declare("2026-11-25"))
+  l.recordDeclaration(bob.declare("2026-11-25"))
+  l.importPaper("10.7/genesis", "G7", @["elder"])
+  let cites = @[Citation(paperId: l.genesisDoi["10.7/genesis"])]
+
+  let v1 = makePaper("Joint Paper", @[alice.keyId, bob.keyId], cites,
+                     content = contentHash("draft one"))
+  let v2 = makePaper("Joint Paper", @[alice.keyId, bob.keyId], cites,
+                     content = contentHash("draft two"))
+  check "content hash changes the id", v1.id != v2.id
+  check "no content keeps the old id",
+    makePaper("T", @["a"], cites).id == paperHash("T", @["a"], cites)
+
+  l.recordSignoff(alice.signSignoff(v1.id))
+  check "one author still missing", l.missingSignoffs(v1) == @[bob.keyId]
+  try:
+    l.submit(v1)
+    check "submit without every sign-off refused", false
+  except LedgerError:
+    check "submit without every sign-off refused", true
+
+  l.recordSignoff(bob.signSignoff(v2.id))
+  check "a sign-off on another version does not count",
+    l.missingSignoffs(v1) == @[bob.keyId]
+
+  var forged = bob.signSignoff(v1.id)
+  forged.signer = alice.keyId
+  try:
+    l.recordSignoff(forged)
+    check "sign-off with a swapped signer refused", false
+  except LedgerError:
+    check "sign-off with a swapped signer refused", true
+
+  l.recordSignoff(bob.signSignoff(v1.id))
+  l.recordSignoff(bob.signSignoff(v1.id))
+  check "repeated sign-off recorded once", l.signoffs[v1.id].len == 2
+  l.submit(v1)
+  check "submit with every sign-off", l.pending.len == 1
+
+  let named = makePaper("Named Author", @[alice.keyId, "Dana"], cites)
+  l.recordSignoff(alice.signSignoff(named.id))
+  check "an author without a key can never sign", l.missingSignoffs(named) == @["Dana"]
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1
