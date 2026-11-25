@@ -33,6 +33,8 @@ type
     paperId*: string       ## the version sent (a sign-off names it)
     title*: string
     round*: int
+    update*: int           ## request: 0 for the round as sent, then 1, 2, ...
+                           ## for merged versions with others' comments
     due*: string           ## ISO date, optional
     signoff*: bool         ## reply: the co-author signs off this version
     docxRef*: string       ## Word copy: its address on the archives, or ""
@@ -46,7 +48,7 @@ proc requestId*(paperId: string; round: int): string =
 
 proc bodyJson(m: CoauthorMessage): JsonNode =
   %*{"kind": $m.kind, "orcid": m.orcid, "name": m.name, "id": m.id,
-     "paperId": m.paperId, "title": m.title, "round": m.round, "due": m.due,
+     "paperId": m.paperId, "title": m.title, "round": m.round, "update": m.update, "due": m.due,
      "signoff": m.signoff, "docxRef": m.docxRef, "docxKey": m.docxKey,
      "org": m.org}
 
@@ -68,7 +70,7 @@ proc openEnvelope*(text: string): CoauthorMessage =
     result = CoauthorMessage(kind: parseEnum[MailKind](b["kind"].getStr),
       sender: sender, orcid: b{"orcid"}.getStr, name: b{"name"}.getStr,
       id: b["id"].getStr, paperId: b["paperId"].getStr, title: b{"title"}.getStr,
-      round: b{"round"}.getInt, due: b{"due"}.getStr, signoff: b{"signoff"}.getBool,
+      round: b{"round"}.getInt, update: b{"update"}.getInt, due: b{"due"}.getStr, signoff: b{"signoff"}.getBool,
       docxRef: b{"docxRef"}.getStr, docxKey: b{"docxKey"}.getStr,
       org: b{"org"}.getStr)
   except JsonParsingError, KeyError, ValueError:

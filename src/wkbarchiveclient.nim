@@ -105,6 +105,11 @@ proc pullLedger*(archive: string): tuple[ledger: Ledger; height: int; root: stri
   result.height = records.len
   result.root = root
 
+proc keysFor*(archive, orcid: string): seq[string] =
+  ## The keys declared for an ORCID iD on this archive (revoked ones left out).
+  for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:
+    result.add k.getStr
+
 proc candidacies*(archive, key: string): JsonNode =
   ## Pending papers `key` is a reviewer candidate for, each with its
   ## seed, candidates and ring (`wkbarchive` documents the shape).

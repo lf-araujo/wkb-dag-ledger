@@ -31,6 +31,7 @@
 ##   GET    /records?since=N             up to 1000 records from index N
 ##   POST   /records                     append one record (422 if refused)
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
+##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
 ##   PUT    /blobs/HASH                  store bytes whose BLAKE2b-256 is HASH
 ##   GET    /blobs/HASH                  the bytes (application/octet-stream)
 ##   HEAD   /blobs/HASH                  200 if held, 404 if not
@@ -186,6 +187,12 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
                                         "result": what})
       else:
         await req.errorReply(Http405, "GET or POST")
+    of "keys":
+      let orcid = req.queryParam("orcid")
+      var keys: seq[string]
+      for k in a.ledger.keysOf(orcid):
+        if not a.ledger.isRevoked(k): keys.add k
+      await req.jsonReply(Http200, %*{"orcid": orcid, "keys": keys})
     of "candidacies":
       let key = req.queryParam("key")
       if not key.isKeyId:
