@@ -274,6 +274,60 @@ peer over Tox; for a light peer it becomes "refresh my roots, my inbox and
 the records I keep" from the archives. A full copy (running an archive)
 is =dag-sync --archive=.
 
+*** Merging the replies of a round
+Each co-author returns their own copy of the version sent. The author
+should not merge them by hand, one Word file after another: the replies
+are merged into one org buffer, every change and comment kept as
+CriticMarkup with its author, and the author resolves it there.
+
+1. *Normalise each reply to org with CriticMarkup* against the version
+   sent (the round's base): a Word reply through otd-import (tracked
+   changes become ={++ ++}=, ={-- --}=, ={~~ ~> ~~}=, Word comments
+   become ={>>[Name] <<}=); an org reply as it is. The author of each
+   change comes from the tracked change (=w:author=), or the replier.
+2. *Turn each reply into edits on the base:* insert at a position, delete
+   or substitute a range, comment on a range, each tagged with its
+   author. Positions are offsets in the base text, so replies are
+   independent of each other.
+3. *Apply the union of the edits.* Edits on separate ranges all apply.
+   Identical edits from several people apply once, with all their names.
+   Overlapping, different edits are a /conflict/: the base text is shown
+   deleted once, each proposal follows as an insertion tagged with its
+   author, and a comment marks the conflict, e.g.
+   ={--old--}{++A's text++}{>>[A]<<}{++B's text++}{>>[B] conflicts with [A]<<}=.
+   Comments never conflict: all are kept, in reply order.
+4. *Result:* one org buffer (=<name>.r<round>.merged.org=) with every
+   change, comment and conflict as tagged CriticMarkup, ready for the
+   author to accept, reject or answer in the editor; otd-export gives the
+   same as tracked changes in Word.
+
+Rules that keep it sound:
+- A reviewer's copy may already hold other people's CriticMarkup (see the
+  next section). On import, only the replier's own changes are new
+  edits; anything by another author is matched against what was sent and
+  left as it was, never treated as accepted or rejected by the replier.
+- The merge is pure (base and replies in, merged text out), so it can be
+  tested on its own and run again when a late reply arrives.
+
+*** Reviewing after someone else has finished
+Co-authors need not review in parallel, blind to each other. When one
+co-author has returned their review, the next one should start from the
+merged version, with the earlier reviewer's changes and comments in it as
+CriticMarkup (tracked changes and comments in Word), so they can answer
+them instead of repeating them.
+
+- When a reply arrives, the author's editor merges it into the round
+  (above) and sends the updated merged copy to every co-author of the
+  round who has not yet opened their copy, as an /update/ of the same
+  request (same id, a higher update number).
+- Cartouche replaces an unopened item with its update silently; an
+  opened one is kept (the reviewer's work is never overwritten) and the
+  status bar says a newer version with others' comments exists; the
+  reviewer may then take it.
+- A reply is always merged against the base of the round, whatever copy
+  it was made on: changes others already made and that the replier left
+  alone are not counted twice (rule above).
+
 *** One request record
 #+begin_example
 request {
@@ -329,6 +383,13 @@ Names to settle; the split follows the package boundary.
   network.
 
 ** Open questions
+- Sequential review for peer review too? Co-author review is identified,
+  so later co-authors seeing earlier comments is only helpful. Anonymous
+  peer review is usually independent: a later reviewer who sees an
+  earlier verdict and comments is anchored by them. Options: independent
+  until all reviews are in, then shown to all (a discussion round); or
+  sequential as for co-authors, with the earlier reviewers' link-tag
+  pseudonyms instead of names.
 - Values for =K=, reviews needed, =FIELD_MIN= and the deadline.
 - What defines a field: citation proximity alone, or declared areas too?
 - Reviewer rewards: blind tokens, or a common pool until they exist?
@@ -681,7 +742,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [11/20]
+* Tasks: workflow alignment [11/22]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
@@ -690,6 +751,8 @@ results follow from the code and data/. That is §4.
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
 - [X] Sign-off: the paper id covers a content hash of the manuscript text; each co-author signs that id (=dag-signoff=, or Cartouche's "Sign off" on return); on a =--signed= ledger =submit= refuses until every author has signed this exact version. Tests written, not yet run
+- [ ] Merge the replies of a round: each reply normalised to org with CriticMarkup against the round's base (otd-import for Word), turned into author-tagged edits, the union applied, overlapping edits shown as tagged alternatives with a conflict comment; one merged buffer per round; only the replier's own changes count from a copy that already held others'. A pure, testable merge
+- [ ] Sequential co-author review: when a reply arrives, send the merged version (earlier changes and comments as CriticMarkup) as an update of the request to co-authors who have not opened their copy; Cartouche swaps unopened items for the update and flags opened ones
 - [X] Co-author review rounds through the archives' mailbox (=src/wkbmail.nim=): =request-review= sends each co-author with a declared key the Word copy and the org text of this version, a new round each time; every message is signed by its sender and sealed to its recipient. =dag-mail= saves replies next to the manuscript (=<name>.r<round>.<ORCID>.docx/.org=, to merge with otd-import) and requests in =<data dir>/wkb-dag/inbox/=; =review-reply [--signoff]= answers from the editor; Cartouche takes requests into its top pile and sends returned ones back. A sign-off names the version that was sent. Envelope tests written, not yet run
 - [X] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw (=dag-extend=); =dag-candidates= verifies it. =dag-init --rule [--draw=K/min]=; trust floor and liveness still to add to the pool. Tests written, not yet run
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
