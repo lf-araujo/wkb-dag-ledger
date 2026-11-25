@@ -137,6 +137,12 @@ proc claimable*(archive, tag: string): seq[tuple[paperId, seed: string; amount: 
   for it in callJson(archive & "/claimable?tag=" & encodeUrl(tag))["papers"]:
     result.add (it["paperId"].getStr, it["seed"].getStr, it["amount"].getInt)
 
+proc revealedOf*(archive, paperId: string): seq[tuple[tag, key, orcid: string]] =
+  ## The reviewers of a published paper who have claimed their pseudonyms.
+  let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
+  for tag, v in j{"revealed"}.getFields:
+    result.add (tag, v{"key"}.getStr, v{"orcid"}.getStr)
+
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
   for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:
