@@ -72,7 +72,8 @@ proc paperRecord*(p: Paper; extensions = 0): JsonNode =
 proc reviewRecord*(r: Review): JsonNode =
   %*{"t": rkReview, "paperId": r.paperId, "reviewer": r.reviewerId,
      "verdict": $r.verdict, "comment": r.comment, "signature": r.signature,
-     "ringSize": r.ringSize}
+     "ringSize": r.ringSize, "commentsRef": r.commentsRef,
+     "commentsKeys": r.commentsKeys}
 
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
@@ -118,7 +119,9 @@ proc reviewOf*(j: JsonNode): Review =
     except ValueError: raise newException(LedgerError, "unknown verdict")
   Review(paperId: j.str("paperId"), reviewerId: j.str("reviewer"),
          verdict: verdict, comment: j{"comment"}.getStr,
-         signature: j{"signature"}.getStr, ringSize: j{"ringSize"}.getInt)
+         signature: j{"signature"}.getStr, ringSize: j{"ringSize"}.getInt,
+         commentsRef: j{"commentsRef"}.getStr,
+         commentsKeys: j{"commentsKeys"}.getElems.mapIt(it.getStr))
 
 # -- applying ------------------------------------------------------------------
 

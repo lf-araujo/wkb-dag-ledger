@@ -703,12 +703,12 @@ results follow from the code and data/. That is §4.
 - [X] Every candidate gets the paper at once: =dag-submit= stores the reviewers' Word copy (the otd-export .docx) on the archives, and Cartouche downloads it as soon as the candidacy appears, whether or not the reviewer takes it up
 - [ ] Paper outline §5 and §7: reviews travel through archive peers and the DAG, not Tox; reviewer discovery is the rule-based draw; drop "Tox as the review channel" from the novelties
 
-* Tasks: later — review app (Cartouche) [2/8]
+* Tasks: later — review app (Cartouche) [3/8]
 - [ ] Headless review core: ledger, bib, requests, signatures and otd import/export build without the editor
 - [ ] Review form as docx content controls; request match (paper hash, round) as a custom property identical for all candidates; =otd-export= writes them, =otd-import= reads them into the review record
 - [X] Window (Cartouche): two stacked piles; double-click opens the working copy in Word; drag down returns it (store and window in =fastsem/cartouche=)
 - [ ] On return: match, import, check required fields, confirm, sign, route
 - [X] Routing: peer reviews ring-signed and sent to the DAG through the archives; co-author reviews back to the author through the mailbox, with the sign-off
 - [ ] Identity: key pair created and held by the app, linked to ORCID (OAuth statement or fingerprint on the public record); recovery and revocation
-- [ ] Strip author metadata (document properties, change and comment authors) before a peer review is signed
+- [X] Peer-review comments reach the authors anonymously: Cartouche strips the reviewer's name (document properties, change and comment authors, people list) from a copy, stores it encrypted on the archives, seals its key to each author, and the ring-signed review record points to it (=commentsRef=, =commentsKeys=)
 - [ ] Status: item states in the reviewed pile; archive agreement and online state in the status bar

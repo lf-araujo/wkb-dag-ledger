@@ -80,6 +80,11 @@ type
                               ## ring review, the encoded ring signature
     ringSize*: int            ## 0: identified review; n: ring-signed over the
                               ## first n candidates (reviewerId = its link tag)
+    commentsRef*: string      ## the reviewed document (author metadata
+                              ## stripped), an encrypted file on the archives
+    commentsKeys*: seq[string] ## its file key sealed to each author, in the
+                              ## paper's author order (hex; "" for an author
+                              ## without a key)
 
   Registration* = object
     paper*: Paper
@@ -355,10 +360,43 @@ proc resolveAuthor*(l: Ledger; author: string): string =
 proc resolveAuthors*(l: Ledger; authors: seq[string]): seq[string] =
   for a in authors: result.add l.resolveAuthor(a)
 
+proc commentsText(r: Review): string =
+  ## The comments' address and sealed keys, when there are any (so reviews
+  ## without them sign the same bytes as before).
+  if r.commentsRef.len > 0:
+    result = "\ncomments " & r.commentsRef
+    for k in r.commentsKeys: result.add "\nkey " & k
+
 proc reviewText*(r: Review): string =
   ## The exact bytes a review signs.
   "wkb-dag review\npaper " & r.paperId & "\nreviewer " & r.reviewerId &
-    "\nverdict " & $r.verdict & "\ncomment " & r.comment
+    "\nverdict " & $r.verdict & "\ncomment " & r.comment & r.commentsText
+
+proc sealCommentsKey*(authors: seq[string]; fileKey: string): seq[string] =
+  ## The comments' file key sealed to each author's key (hex), in author
+  ## order; "" for an author written as a name. Only the authors can open
+  ## the reviewed document; the archives and the other reviewers cannot.
+  for a in authors:
+    if a.isKeyId:
+      var h = ""
+      for c in seal(a, fileKey): h.add ord(c).toHex(2).toLowerAscii
+      result.add h
+    else:
+      result.add ""
+
+proc openCommentsKey*(id: Identity; p: Paper; r: Review): string =
+  ## The comments' file key, for an author of `p`; raises IdentityError if
+  ## we are not among them or the key does not open.
+  let i = p.authors.find(id.keyId)
+  if i < 0 or i >= r.commentsKeys.len or r.commentsKeys[i].len == 0:
+    raise newException(IdentityError, "the comments are not sealed to this key")
+  var sealed = ""
+  let h = r.commentsKeys[i]
+  try:
+    for k in countup(0, h.len - 2, 2): sealed.add char(parseHexInt(h[k .. k + 1]))
+  except ValueError:
+    raise newException(IdentityError, "malformed sealed key")
+  id.open(sealed)
 
 proc signReview*(id: Identity; paperId: PaperId; verdict: ReviewVerdict;
                  comment = ""): Review =
@@ -371,7 +409,7 @@ proc ringReviewText*(r: Review): string =
   ## The exact bytes a ring review signs (no reviewer: the tag is the
   ## pseudonym, and comes out of the signature).
   "wkb-dag ring review\npaper " & r.paperId & "\nverdict " & $r.verdict &
-    "\nring " & $r.ringSize & "\ncomment " & r.comment
+    "\nring " & $r.ringSize & "\ncomment " & r.comment & r.commentsText
 
 proc ringOf*(l: Ledger; reg: Registration; n: int): seq[RingPoint] =
   ## The ring for the first `n` candidates: their declared ring keys, in
