@@ -287,7 +287,11 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         let bar = slot.find('|')
         if bar > 0 and slot[0 ..< bar] == pid:
           revealed[slot[bar + 1 .. ^1]] = %*{"key": key, "orcid": a.ledger.orcidOf(key)}
+      var unclaimed = 0                   # reviewers' shares still held
+      for slot in a.ledger.heldReviews.keys:
+        if slot.startsWith(pid & "|"): inc unclaimed
       await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
+                                      "unclaimed": unclaimed,
                                       "reviews": reviews,
                                       "history": a.ledger.histories.getOrDefault(pid),
                                       "publication": a.ledger.publications.getOrDefault(pid),

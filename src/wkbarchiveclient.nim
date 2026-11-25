@@ -137,6 +137,11 @@ proc claimable*(archive, tag: string): seq[tuple[paperId, seed: string; amount: 
   for it in callJson(archive & "/claimable?tag=" & encodeUrl(tag))["papers"]:
     result.add (it["paperId"].getStr, it["seed"].getStr, it["amount"].getInt)
 
+proc unclaimedOf*(archive, paperId: string): int =
+  ## How many reviewers of a published paper have not claimed their share
+  ## (and so are not named) yet.
+  callJson(archive & "/reviews?paper=" & encodeUrl(paperId)){"unclaimed"}.getInt
+
 proc revealedOf*(archive, paperId: string): seq[tuple[tag, key, orcid: string]] =
   ## The reviewers of a published paper who have claimed their pseudonyms.
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
