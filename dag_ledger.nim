@@ -14,6 +14,18 @@
 ##                                        signed reviews and sign-offs; --rule
 ##                                        draws K reviewer candidates per paper
 ##                                        (waiting below min)
+##                                        --funders=me,key2 --allocation=N
+##                                        --fquorum=N: the DAG funder's keys, the
+##                                        treasury's genesis coins, signatures a
+##                                        spend needs; --council=25/9/10/500:
+##                                        seats/quorum/years/papers to mature
+##   dag-withdraw <paperId>            -- take your paper out of review
+##   dag-stand <term>                  -- stand for the treasury council
+##   dag-transfer <from|me> <to> <amount> -- move coins (signed on a signed ledger)
+##   dag-treasury sign <to> <amount>   -- a funder's/councillor's signature for
+##                                        the treasury's next transfer (key:sig)
+##   dag-treasury send <to> <amount> <key:sig>...
+##                                     -- post it once a quorum has signed
 ##   dag-candidates <paperId>          -- the candidate set of a pending paper,
 ##                                        verified against the ledger
 ##   dag-extend <paperId>              -- draw K more candidates
@@ -504,7 +516,31 @@ proc extend*(app: var App) =
         if not loadMyIdentity():
           return "dag: 'me' needs a key -- dag-identity <your ORCID iD> first"
         ids = ids.mapIt(if it == "me": myIdentity.keyId else: it)
-      ledger = newLedger(supply, ids)
+      var funders: seq[string]
+      var allocation, fquorum = 0
+      for arg in args:
+        try:
+          if arg.startsWith("--funders="):
+            funders = arg[10 .. ^1].split(",").mapIt(it.strip)
+            if "me" in funders:
+              if not loadMyIdentity(): return "dag: 'me' needs a key -- dag-identity first"
+              funders = funders.mapIt(if it == "me": myIdentity.keyId else: it)
+          elif arg.startsWith("--allocation="): allocation = parseInt(arg[13 .. ^1])
+          elif arg.startsWith("--fquorum="): fquorum = parseInt(arg[10 .. ^1])
+        except ValueError:
+          return "dag: --allocation and --fquorum take whole numbers"
+      ledger = newLedger(supply, ids, funders, allocation, fquorum)
+      for arg in args:
+        if arg.startsWith("--council="):
+          let c = arg[10 .. ^1].split("/")
+          try:
+            if c.len != 4: raise newException(ValueError, "")
+            ledger.councilSeats = parseInt(c[0])
+            ledger.councilQuorum = parseInt(c[1])
+            ledger.councilYears = parseInt(c[2])
+            ledger.councilFrom = parseInt(c[3])
+          except ValueError:
+            return "dag: --council=seats/quorum/years/papers, e.g. --council=25/9/10/500"
       ledger.requireSignatures = "--signed" in args
       ledger.byRule = "--rule" in args
       for arg in args:
@@ -522,7 +558,10 @@ proc extend*(app: var App) =
       a.msg = "dag: ledger created, supply=" & $supply & ", " & $ids.len &
               " members" & (if ledger.requireSignatures: ", signed" else: "") &
               (if ledger.byRule: ", reviewers by rule (K=" & $ledger.drawSize &
-                                 ", min " & $ledger.drawMin & ")" else: "") & note
+                                 ", min " & $ledger.drawMin & ")" else: "") &
+              (if funders.len > 0: ", treasury " & $allocation & " coins held by " &
+                 $funders.len & " funder key(s), quorum " & $ledger.funderQuorum else: "") &
+              note
       a.msg)
 
   registerCtlVerb("dag-import", "import a paper by DOI: <doi> <title>",
@@ -774,12 +813,82 @@ proc extend*(app: var App) =
       except LedgerError as e:
         result = "dag: " & e.msg)
 
-  registerCtlVerb("dag-transfer", "invite a new author: <from> <to> <amount>",
+  registerCtlVerb("dag-withdraw", "take your paper out of review: <paperId>",
     proc(a: var App; args: seq[string]; body: string): string =
       if not dagReady: return "dag: no ledger"
-      if args.len < 3: return "usage: dag-transfer <from> <to> <amount>"
+      if args.len < 1: return "usage: dag-withdraw <paperId>"
+      if not loadMyIdentity(): return "dag: withdrawing needs your key (dag-identity)"
+      let record = withdrawRecord(myIdentity, args[0])
+      try:
+        a.msg = "dag: " & ledger.applyRecord(record, false) & toArchives(record)
+        result = a.msg
+      except LedgerError as e:
+        result = "dag: " & e.msg)
+
+  registerCtlVerb("dag-stand", "stand for the treasury council: <term>",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger"
+      if not loadMyIdentity(): return "dag: standing needs your key (dag-identity)"
+      let term = try: parseInt(args[0]) except: ledger.termOf(ledger.now) + 1
+      let record = standRecord(myIdentity, term)
+      try:
+        a.msg = "dag: " & ledger.applyRecord(record, false) & toArchives(record)
+        result = a.msg
+      except LedgerError as e:
+        result = "dag: " & e.msg)
+
+  registerCtlVerb("dag-treasury",
+    "treasury spends: sign <to> <amount> | send <to> <amount> <key:sig>...",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger"
+      if args.len < 3: return "usage: dag-treasury sign <to> <amount> | send <to> <amount> <key:sig>..."
+      let amount = try: int(parseFloat(args[2]) * coinUnit.float + 0.5) except: 0
+      let next = ledger.transferSeq.getOrDefault(treasuryId) + 1
+      let (signers, quorum, council) = ledger.treasurySigners()
+      case args[0]
+      of "sign":
+        if not loadMyIdentity(): return "dag: signing needs your key (dag-identity)"
+        if myIdentity.keyId notin signers:
+          return "dag: your key is not among the treasury's signers"
+        a.msg = "dag: treasury transfer #" & $next & " of " & formatCoins(amount) &
+                " to " & args[1] & " -- your signature (send it to whoever collects; " &
+                $quorum & " of the " & (if council: "council" else: "funders") & " needed): " &
+                myIdentity.keyId & ":" &
+                myIdentity.signTransfer(treasuryId, args[1], amount, next)
+        result = a.msg
+      of "send":
+        var sigs: seq[(string, string)]
+        for x in args[3 .. ^1]:
+          let i = x.find(':')
+          if i > 0: sigs.add (x[0 ..< i], x[i + 1 .. ^1])
+        let record = transferRecord(treasuryId, args[1], amount, next, sigs)
+        try:
+          a.msg = "dag: " & ledger.applyRecord(record, false) & toArchives(record)
+          result = a.msg
+        except LedgerError as e:
+          result = "dag: " & e.msg
+      else:
+        result = "usage: dag-treasury sign <to> <amount> | send <to> <amount> <key:sig>...")
+
+  registerCtlVerb("dag-transfer", "move coins: <from|me> <to> <amount>",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger"
+      if args.len < 3: return "usage: dag-transfer <from|me> <to> <amount>"
       # in coins, decimals allowed; the ledger counts micro-coins
       let amount = try: int(parseFloat(args[2]) * coinUnit.float + 0.5) except: 0
+      let mine = args[0] == "me" or (loadMyIdentity() and args[0] == myIdentity.keyId)
+      if ledger.requireSignatures or mine:
+        # a ledger record, signed by our own key
+        if not mine or not loadMyIdentity():
+          return "dag: on a signed ledger you transfer only your own coins (from = me)"
+        let next = ledger.transferSeq.getOrDefault(myIdentity.keyId) + 1
+        let record = transferRecord(myIdentity.keyId, args[1], amount, next,
+          [(myIdentity.keyId, myIdentity.signTransfer(myIdentity.keyId, args[1], amount, next))])
+        try:
+          a.msg = "dag: " & ledger.applyRecord(record, false) & toArchives(record)
+          return a.msg
+        except LedgerError as e:
+          return "dag: " & e.msg
       try:
         ledger.transfer(args[0], args[1], amount)
         a.msg = "dag: transferred " & formatCoins(amount) & " coins from " & args[0] &
