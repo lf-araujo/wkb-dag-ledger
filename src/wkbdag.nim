@@ -442,7 +442,9 @@ proc eligiblePool*(l: Ledger; height: int; trustAt = -1): seq[string] =
   ## (from the first `trustAt` endorsements) reaches it. Sorted, no repeats.
   var pool = l.founders
   for i in 0 ..< min(height, l.order.len):
-    for a in l.papers[l.order[i]].authors:
+    let q = l.papers[l.order[i]]
+    if q.imported: continue             # cited works' authors are not reviewers
+    for a in q.authors:
       if a notin pool: pool.add a
   if l.requireSignatures: pool.keepItIf(it.isKeyId)
   if l.trustFloor > 0:
@@ -674,9 +676,10 @@ proc hasStake*(l: Ledger; identity: string): bool =
   ## committed paper. A coin balance is NOT stake: the faucet gives every
   ## new identity coins, so counting balances would let three fresh
   ## identities commit a paper together.
+  ## Imported works do not count: their authors did not go through review.
   if identity in l.founders: return true
   for _, p in l.papers:
-    if identity in p.authors: return true
+    if not p.imported and identity in p.authors: return true
   false
 
 # -- identities: ORCID declarations, signed reviews ----------------------------
@@ -878,24 +881,37 @@ proc readyToCommit*(l: Ledger; reg: Registration): bool =
       accepted.add r.reviewerId
   accepted.len >= minReviewers
 
+proc apportion*(total: int; weights: openArray[int]): seq[int] =
+  ## Split `total` coins in proportion to `weights` by largest remainder:
+  ## each gets the whole part of their quota, and the coins left go one by
+  ## one to the largest fractional parts (ties: earlier first). Nothing is
+  ## lost, and nobody is more than one coin from their exact quota.
+  result = newSeq[int](weights.len)
+  var sum = 0
+  for w in weights: sum += w
+  if sum == 0 or total <= 0: return
+  var given = 0
+  var rems: seq[(int, int)]                # (remainder, -index) to sort
+  for i, w in weights:
+    result[i] = total * w div sum
+    given += result[i]
+    rems.add (total * w mod sum, -i)
+  rems.sort(SortOrder.Descending)
+  for k in 0 ..< total - given:
+    inc result[-rems[k][1]]
+
 proc authorShares*(n, share: int): seq[int] =
   ## How a cited paper's share is split between its `n` authors: half to
   ## the first and last authors (a quarter each), half among the authors in
-  ## between. One author takes it all; two split it evenly. What integer
-  ## division leaves over is not in the result (it goes to the common pool).
-  result = newSeq[int](n)
-  if n == 0: return
-  if n == 1:
-    result[0] = share
-  elif n == 2:
-    result[0] = share div 2
-    result[1] = share div 2
-  else:
-    let ends = share div 2
-    result[0] = ends div 2
-    result[^1] = ends div 2
-    let middle = (share - ends) div (n - 2)
-    for i in 1 .. n - 2: result[i] = middle
+  ## between. One author takes it all; two split it evenly. Apportioned by
+  ## largest remainder, so the whole share is paid out.
+  if n == 0: return @[]
+  if n == 1: return @[share]
+  if n == 2: return apportion(share, [1, 1])
+  # ends 1/4 each, middles 1/(2(n-2)) each: weights n-2 and 2 (times 4(n-2))
+  var weights = newSeq[int](n)
+  for i in 0 ..< n: weights[i] = if i == 0 or i == n - 1: n - 2 else: 2
+  apportion(share, weights)
 
 proc commit*(l: var Ledger; reg: var Registration) =
   ## Accept a paper onto the DAG: burn the fee from the first author, split
@@ -958,12 +974,11 @@ proc commit*(l: var Ledger; reg: var Registration) =
       weights.add w
     else:
       weights[k] = max(weights[k], w)
-  var total = 0
-  for w in weights: total += w
   if reviewers.len > 0 and reviewPortion > 0:
     var paid = 0
+    let shares = apportion(reviewPortion, weights)
     for i, r in reviewers:
-      let share = reviewPortion * weights[i] div total
+      let share = shares[i]
       paid += share
       if r.startsWith("link:"):
         let key = p.id & "|" & r

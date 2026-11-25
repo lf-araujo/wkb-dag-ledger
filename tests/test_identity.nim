@@ -81,7 +81,11 @@ block:
   l.importPaper("10.6/genesis", "G6", @["elder@tox"])
   let p = makePaper("Signed Review Test", @["alice@tox"],
                     @[Citation(paperId: l.genesisDoi["10.6/genesis"])])
+  # submitted before signatures are required (alice is a name and cannot
+  # sign off); what this block tests is the signed reviews that follow
+  l.requireSignatures = false
   l.submit(p)
+  l.requireSignatures = true
   l.addReview(p.id, bob.signReview(p.id, rvAccept, "clear methods"))
   check "signed review by declared key accepted", l.pending[0].reviews.len == 1
 

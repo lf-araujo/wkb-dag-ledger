@@ -226,14 +226,16 @@ block:
     except LedgerError:
       inc rejected
   check "three faucet identities cannot review", rejected == 3
-  check "author of a committed paper has stake", l.hasStake("elder@tox")
+  check "an imported work's author has no stake (not reviewed on the DAG)",
+    not l.hasStake("elder@tox")
 
 # -- reviewer pay: every completed review, not only acceptances ----------------
 block:
   var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox", "erin@tox"])
   l.importPaper("10.8/genesis", "G8", @["elder@tox"])
+  # fee 100: with the default 10, 3 coins among 4 reviewers leaves one at 0
   let p = makePaper("Pay Test", @["alice@tox"],
-                    @[Citation(paperId: l.genesisDoi["10.8/genesis"])])
+                    @[Citation(paperId: l.genesisDoi["10.8/genesis"])], fee = 100)
   l.submit(p)
   for r in ["bob@tox", "carol@tox", "dave@tox"]:
     l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))

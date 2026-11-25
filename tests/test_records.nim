@@ -41,8 +41,10 @@ block:
   l = replay(log)
   check "replay commits the paper", l.isCommitted(paper.id)
   check "replay keeps declarations", l.declarations.len == 4
-  check "replay pays the cited author",
-    l.balances.getOrDefault("elder") > 0
+  # the cited work is imported and its author has no ORCID iD on record:
+  # their share goes to the common pool
+  check "replay pays the cited work's share",
+    l.balances.getOrDefault(commonPoolId) > 0
 
   # roots: same log, same root; any change, another root
   var r1, r2 = emptyRoot
