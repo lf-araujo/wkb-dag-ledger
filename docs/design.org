@@ -287,7 +287,9 @@ by largest remainder, so no unit is lost.
   citing nothing on the DAG sends the 70% to the common pool. Splits are by
   largest remainder: nothing is burned, nothing lost.
 - /Rejection, send-back, or a paper never finished/ costs nothing; a
-  revision does not pay again.
+  revision does not pay again. /Withdrawal/ (=dag-withdraw=, signed by any
+  author) takes a paper out of review and releases its reserved fee;
+  nobody is charged or paid, and the record stays on the log.
 - /The faucet/ mints 5 coins once per ORCID iD (not per key), claimed by
   the key itself, and the archive pays it only when the key is on that
   ORCID record, so invented or borrowed ORCID iDs get nothing. The supply

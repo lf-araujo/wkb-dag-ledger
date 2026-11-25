@@ -198,6 +198,7 @@ type
     histories*: Table[PaperId, string]   ## committed paper -> its review history
                                          ## (archive address of the document)
     faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
+    withdrawn*: seq[PaperId]             ## papers their authors took out of review
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
@@ -702,6 +703,26 @@ proc signClaim*(id: Identity; paperId, seed: PaperId; tag: string):
   ## The claim of our pseudonym `tag` on a published paper (draw seed `seed`).
   let ctx = claimText(paperId, tag, id.keyId)
   (id.proveTag(seed, ctx), id.sign(ctx))
+
+proc withdrawText*(paperId: PaperId): string = "wkb-dag withdraw\npaper " & paperId
+
+proc signWithdrawal*(id: Identity; paperId: PaperId): string =
+  id.sign(withdrawText(paperId))
+
+proc withdraw*(l: var Ledger; paperId: PaperId; signer, signature: string) =
+  ## An author takes a paper out of review: it leaves `pending`, its
+  ## reserved fee is released, nobody is charged or paid. Any author may
+  ## (consent can be withdrawn by any of them); the record stays on the log.
+  var i = -1
+  for k, reg in l.pending:
+    if reg.paper.id == paperId: i = k
+  if i < 0: raise newException(LedgerError, "no paper under review: " & paperId)
+  if signer notin l.pending[i].paper.authors:
+    raise newException(LedgerError, "only an author can withdraw a paper")
+  if not verify(signer, withdrawText(paperId), signature):
+    raise newException(LedgerError, "withdrawal signature does not verify")
+  l.pending.delete i
+  l.withdrawn.add paperId
 
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a

@@ -794,6 +794,30 @@ block:
   for _, v in l.heldReviews: total += v
   check "no coin is lost", total == l.supply
 
+# -- withdrawal: an author takes a paper out of review ------------------------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let mal = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(60, @[alice.keyId, "bob@tox", "carol@tox", "dave@tox"])
+  let p = makePaper("To withdraw", @[alice.keyId], @[], references = @[Reference(text: "x")])
+  l.submit(p)
+  check "fee reserved", l.available(alice.keyId) == 5 * coinUnit
+  try:
+    l.withdraw(p.id, mal.keyId, mal.signWithdrawal(p.id))
+    check "only an author can withdraw", false
+  except LedgerError:
+    check "only an author can withdraw", true
+  let before = l.balances[alice.keyId]
+  l.withdraw(p.id, alice.keyId, alice.signWithdrawal(p.id))
+  check "withdrawn: out of review", l.pending.len == 0 and p.id in l.withdrawn
+  check "the reservation is released, nothing charged",
+    l.available(alice.keyId) == 15 * coinUnit and l.balances[alice.keyId] == before
+  try:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: "bob@tox", verdict: rvAccept))
+    check "no reviews after withdrawal", false
+  except LedgerError:
+    check "no reviews after withdrawal", true
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

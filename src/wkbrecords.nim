@@ -28,9 +28,10 @@ const
   rkHistory* = "dag-history"
   rkEndorsement* = "dag-endorsement"
   rkClaim* = "dag-claim"
+  rkWithdraw* = "dag-withdraw"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement, rkClaim]
+                  rkEndorsement, rkClaim, rkWithdraw]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -109,6 +110,11 @@ proc claimRecord*(id: Identity; paperId, seed: PaperId; tag: string): JsonNode =
   let (proof, signature) = id.signClaim(paperId, seed, tag)
   %*{"t": rkClaim, "paperId": paperId, "tag": tag, "key": id.keyId,
      "proof": proof, "signature": signature}
+
+proc withdrawRecord*(id: Identity; paperId: PaperId): JsonNode =
+  ## An author takes a paper out of review.
+  %*{"t": rkWithdraw, "paperId": paperId, "signer": id.keyId,
+     "signature": id.signWithdrawal(paperId)}
 
 proc endorsementRecord*(e: Endorsement): JsonNode =
   %*{"t": rkEndorsement, "endorser": e.endorser, "endorsed": e.endorsed,
@@ -241,6 +247,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkWithdraw:
+    let pid = j.str("paperId")
+    l.withdraw(pid, j.str("signer"), j.str("signature"))
+    "withdrawn " & pid
   of rkClaim:
     let pid = j.str("paperId")
     l.claimReview(pid, j.str("tag"), j.str("key"), j.str("proof"), j.str("signature"))
