@@ -280,9 +280,17 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         if "\"dag-review\"" notin line or pid notin line: continue
         let j = parseJson(line)
         if j{"t"}.getStr == rkReview and j{"paperId"}.getStr == pid: reviews.add j
+      # once a reviewer has claimed their pseudonym (after publication),
+      # who they are: their key and its ORCID iD
+      var revealed = newJObject()
+      for slot, key in a.ledger.revealed:
+        let bar = slot.find('|')
+        if bar > 0 and slot[0 ..< bar] == pid:
+          revealed[slot[bar + 1 .. ^1]] = %*{"key": key, "orcid": a.ledger.orcidOf(key)}
       await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
                                       "reviews": reviews,
-                                      "history": a.ledger.histories.getOrDefault(pid)})
+                                      "history": a.ledger.histories.getOrDefault(pid),
+                                      "revealed": revealed})
     of "lookup":
       let doi = req.queryParam("doi").toLowerAscii
       let dagid = req.queryParam("dagid")
