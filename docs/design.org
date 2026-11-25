@@ -294,7 +294,11 @@ by largest remainder, so no unit is lost.
 - /The faucet/ mints 5 coins once per ORCID iD (not per key), claimed by
   the key itself, and the archive pays it only when the key is on that
   ORCID record, so invented or borrowed ORCID iDs get nothing. The supply
-  records the minting.
+  records the minting. Against farming with many new ORCID records: the
+  record must list at least one work added by a trusted source (Crossref,
+  a publisher, a repository -- not typed in by its owner), and faucet coins
+  are a fee credit: they pay the key's own fees (spent first) and can never
+  be transferred, so farmed coins cannot be pooled or sold.
 
 *** The DAG funder and the treasury
 Whoever funds the network (archives, development, operation) is the /DAG

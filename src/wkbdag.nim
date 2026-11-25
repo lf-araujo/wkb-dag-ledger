@@ -207,6 +207,8 @@ type
                                          ## (archive address of the document)
     faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
     withdrawn*: seq[PaperId]             ## papers their authors took out of review
+    feeCredit*: Table[string, int]       ## faucet coins left: pay own fees only,
+                                         ## never transferable (no point farming)
     funders*: seq[string]                ## the DAG funder's keys: together control the
                                          ## treasury
     funderQuorum*: int                   ## how many of them must sign a spend
@@ -998,6 +1000,9 @@ proc commit*(l: var Ledger; reg: var Registration) =
       "not enough acceptances: " & $reg.acceptCount & "/" & $minReviewers)
   let p = reg.paper
   l.balances[p.authors[0]] = l.balances.getOrDefault(p.authors[0], 0) - p.fee
+  if l.feeCredit.hasKey(p.authors[0]):             # faucet coins are spent first
+    let left = max(0, l.feeCredit[p.authors[0]] - p.fee)
+    if left == 0: l.feeCredit.del p.authors[0] else: l.feeCredit[p.authors[0]] = left
   # split the fee: (100 - reviewerShare)% to cited authors,
   #                reviewerShare% to the reviewers
   let citedPortion = p.fee * (100 - reviewerShare) div 100
@@ -1207,6 +1212,7 @@ proc faucet*(l: var Ledger; toId: string; signature = "") =
       raise newException(LedgerError, "the faucet already paid this ORCID iD")
     l.faucetOrcids.add orcid
   l.balances[toId] = faucetAmount
+  l.feeCredit[toId] = faucetAmount             # for its own fees, not to transfer
   l.supply += faucetAmount                     # minted: the supply says so
 
 proc transferText*(fromId, toId: string; amount, seq: int): string =
@@ -1223,10 +1229,12 @@ proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
   ## This is the onboarding mechanism: you need coins to register a
   ## paper, and you get coins by being cited or by invitation.
   if amount <= 0: raise newException(LedgerError, "amount must be positive")
-  if l.available(fromId) < amount:
+  let spendable = l.available(fromId) - l.feeCredit.getOrDefault(fromId)
+  if spendable < amount:
     raise newException(LedgerError, "insufficient balance: " &
-      formatCoins(max(0, l.available(fromId))) & " available (fees of papers under " &
-      "review are reserved), " & formatCoins(amount) & " asked")
+      formatCoins(max(0, spendable)) & " transferable (fees of papers under " &
+      "review are reserved; faucet coins pay only one's own fees), " &
+      formatCoins(amount) & " asked")
   l.balances[fromId] = l.balances.getOrDefault(fromId, 0) - amount
   l.balances[toId] = l.balances.getOrDefault(toId, 0) + amount
 

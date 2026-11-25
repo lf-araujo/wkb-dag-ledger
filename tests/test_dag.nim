@@ -923,6 +923,27 @@ block:
   y.now = y.termStart(3)
   check "too few reviewed papers: still the funders", not y.treasurySigners().council
 
+# -- faucet coins pay only one's own fees ----------------------------------------
+block:
+  var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"])
+  l.faucet("newbie@tox")
+  try:
+    l.transfer("newbie@tox", "farm@tox", coinUnit)
+    check "faucet coins cannot be transferred", false
+  except LedgerError:
+    check "faucet coins cannot be transferred", true
+  l.transfer("bob@tox", "newbie@tox", 10 * coinUnit)
+  let p = makePaper("Newbie", @["newbie@tox"], @[], references = @[Reference(text: "x")])
+  l.submit(p)
+  for r in ["bob@tox", "carol@tox", "dave@tox"]:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+  var reg = l.pending[0]
+  l.commit(reg)
+  check "faucet coins pay the fee first", l.feeCredit.getOrDefault("newbie@tox") == 0 and
+    l.balances["newbie@tox"] == 5 * coinUnit
+  l.transfer("newbie@tox", "farm@tox", 5 * coinUnit)
+  check "the rest is the author's own to transfer", l.balances["farm@tox"] == 5 * coinUnit
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

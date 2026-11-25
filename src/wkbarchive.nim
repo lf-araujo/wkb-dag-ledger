@@ -205,6 +205,28 @@ proc orcidListsKey(orcid, key: string): Future[bool] {.async.} =
   finally:
     client.close()
 
+proc orcidHasTrustedWork(orcid: string): Future[bool] {.async.} =
+  ## Whether the ORCID record lists a work added by a trusted source (Crossref,
+  ## a publisher, a repository: a member client), not typed in by its owner.
+  ## Freshly made ORCID records have none, so farming the faucet with them
+  ## gets nothing.
+  let client = newAsyncHttpClient(userAgent = "wkb-dag-archive/0.1",
+                                  headers = newHttpHeaders({"Accept": "application/json"}))
+  try:
+    let fut = client.getContent("https://pub.orcid.org/v3.0/" & orcid & "/works")
+    if not await fut.withTimeout(crossrefTimeoutMs): return false
+    for g in parseJson(fut.read){"group"}.getElems:
+      for w in g{"work-summary"}.getElems:
+        let src = w{"source"}
+        if not src.isNil and not src{"source-client-id"}.isNil and
+           src{"source-client-id"}.kind == JObject:
+          return true
+    return false
+  except CatchableError:
+    return false
+  finally:
+    client.close()
+
 proc importReferences(a: Archive; paper: JsonNode) {.async.} =
   ## Import the paper's DOIs that are not on the DAG yet (in parallel).
   var dois: seq[string]
@@ -290,6 +312,10 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
           if orcid.len == 0 or not await orcidListsKey(orcid, key):
             await req.errorReply(Http422, "the faucet pays a key listed on its " &
               "ORCID record (keyword wkb-dag:" & key & ")")
+            return
+          if not await orcidHasTrustedWork(orcid):
+            await req.errorReply(Http422, "the faucet pays ORCID records with at least one " &
+              "work added by Crossref, a publisher or a repository (not typed in by hand)")
             return
         if record{"t"}.getStr == rkPaper:
           await a.importReferences(record)
