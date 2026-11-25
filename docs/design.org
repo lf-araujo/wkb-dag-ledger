@@ -802,7 +802,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [18/26]
+* Tasks: workflow alignment [20/26]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
@@ -825,8 +825,8 @@ results follow from the code and data/. That is §4.
 - [X] Files of any size: chunks plus a manifest on the archives (=src/wkbfiles.nim=), encrypted per round for co-author drafts, mail carrying address and key, =--max-blob= per archive, =dag-attach= / =dag-fetch= for referenced data. Not yet run
 - [X] Review history on acceptance: a =dag-history= record (signed by an author, once, for a committed paper) points to a plain document with every round's reviewer comments (Word comments with the passage they are on, under the reviewers' pseudonyms and verdicts) and the authors' responses (the response section of each revision); not the history of the text or figures. Cartouche publishes it from the first author's machine on acceptance
 - [ ] Pay reviews unlinkably: anonymous reviewers' share now goes to a common pool (=pool:reviews=); blind tokens to redeem it are still to do
-- [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
-- [ ] Archive peers: full ledger, derived state, published state root
+- [X] Light peers: not needed. The log is public and anyone can replay all of it (an archive, or =dag-pull=) and check every answer; archives cross-check each other (mirrors stop on divergence, Cartouche shows agreement); what stays private (drafts, comments until publication, reviewer identities) is protected by encryption and ring signatures, which proofs against state roots would not add to. Security-sensitive single answers are checked instead: a key is confirmed on every answering archive and on the person's ORCID record
+- [X] Archive peers: full ledger, derived state, published state root (the hash chain over the log)
 - [X] Every candidate gets the paper at once: =dag-submit= stores the reviewers' Word copy (the otd-export .docx) on the archives, and Cartouche downloads it as soon as the candidacy appears, whether or not the reviewer takes it up
 - [ ] Paper outline §5 and §7: reviews travel through archive peers and the DAG, not Tox; reviewer discovery is the rule-based draw; drop "Tox as the review channel" from the novelties
 
@@ -836,6 +836,6 @@ results follow from the code and data/. That is §4.
 - [X] Window (Cartouche): two stacked piles; double-click opens the working copy in Word; drag down returns it (store and window in =fastsem/cartouche=)
 - [ ] On return: match, import, check required fields, confirm, sign, route
 - [X] Routing: peer reviews ring-signed and sent to the DAG through the archives; co-author reviews back to the author through the mailbox, with the sign-off
-- [X] Identity: key pair created and held by the app, declared against the ORCID iD; backup encrypted with a recovery code; revocation signed by the key (=dag-revocation= record: the ledger refuses the key's declarations, sign-offs and reviews, and leaves it out of rings). Still open: proving ORCID control (OAuth or the key on the ORCID record)
+- [X] Identity: key pair created and held by the app, declared against the ORCID iD; backup encrypted with a recovery code; revocation signed by the key (=dag-revocation= record: the ledger refuses the key's declarations, sign-offs and reviews, and leaves it out of rings). ORCID control: the key is listed on the ORCID record as the keyword =wkb-dag:<key id>=, which only the owner can edit; Cartouche checks it (ORCID's public API) before sealing drafts to a co-author or endorsing
 - [X] Peer-review comments reach the authors anonymously: Cartouche strips the reviewer's name (document properties, change and comment authors, people list) from a copy, stores it encrypted on the archives, seals its key to each author, and the ring-signed review record points to it (=commentsRef=, =commentsKeys=)
 - [ ] Status: item states in the reviewed pile; archive agreement and online state in the status bar
