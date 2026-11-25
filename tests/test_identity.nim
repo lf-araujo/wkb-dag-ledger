@@ -151,7 +151,7 @@ block:
 
 # -- ring signatures ---------------------------------------------------------------
 block:
-  var keys: seq[tuple[secret: Scalar; public: Point]]
+  var keys: seq[tuple[secret: RingScalar; public: RingPoint]]
   for i in 0 ..< 5: keys.add newRingKey()
   let ring = keys.mapIt(it.public)
   let sig = ringSign(keys[2].secret, ring, "paper-A", "accept")

@@ -373,7 +373,7 @@ proc ringReviewText*(r: Review): string =
   "wkb-dag ring review\npaper " & r.paperId & "\nverdict " & $r.verdict &
     "\nring " & $r.ringSize & "\ncomment " & r.comment
 
-proc ringOf*(l: Ledger; reg: Registration; n: int): seq[Point] =
+proc ringOf*(l: Ledger; reg: Registration; n: int): seq[RingPoint] =
   ## The ring for the first `n` candidates: their declared ring keys, in
   ## draw order. A candidate without a declared ring key is left out (and
   ## so cannot review anonymously).

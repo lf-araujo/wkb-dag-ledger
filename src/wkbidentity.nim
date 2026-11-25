@@ -22,8 +22,8 @@ type
     orcid*: string
     public*: PublicKey
     secret: SecretKey
-    ringPublic*: Point        ## ring key, for anonymous peer reviews
-    ringSecret: Scalar
+    ringPublic*: RingPoint        ## ring key, for anonymous peer reviews
+    ringSecret: RingScalar
 
   Declaration* = object
     ## "This ORCID iD controls this key", signed by the key.
@@ -146,7 +146,7 @@ proc valid*(d: Declaration): bool =
     except RingError: return false
   validOrcid(d.orcid) and verify(d.key, d.declarationText, d.sig)
 
-proc ringSign*(id: Identity; ring: openArray[Point]; scope, message: string): RingSignature =
+proc ringSign*(id: Identity; ring: openArray[RingPoint]; scope, message: string): RingSignature =
   ## Sign as one unnamed member of `ring` (which must hold our ring key).
   try:
     ringSign(id.ringSecret, ring, scope, message)
