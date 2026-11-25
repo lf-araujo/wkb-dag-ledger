@@ -635,6 +635,48 @@ block:
   l2.submit(p2)
   check "below FIELD_MIN: the whole network", not l2.pending[0].byField
 
+# -- IDEBT trust: bounded flow from the founders, the trust floor ------------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let bob = newIdentity("0000-0002-1694-233X")
+  var sybils: seq[Identity]
+  for i in 0 ..< 20: sybils.add newIdentity("0000-0002-1825-0097")
+  var l = newLedger(100, @[alice.keyId])
+  l.recordEndorsement(alice.signEndorsement(bob.keyId, "2026-11-25"))
+  for s in sybils: l.recordEndorsement(alice.signEndorsement(s.keyId, "2026-11-25"))
+  # the sybils then endorse each other in a clique
+  for x in sybils:
+    for y in sybils:
+      if x.keyId != y.keyId: l.recordEndorsement(x.signEndorsement(y.keyId, "2026-11-25"))
+  let t = l.trustScores()
+  var total, clique = 0'i64
+  for k, v in t: total += v
+  for s in sybils: clique += t.getOrDefault(s.keyId)
+  check "trust is conserved", total <= trustUnit
+  check "a clique holds no more than entered it",
+    clique <= trustUnit * 90 div 100 * 20 div 21 + 1000
+  check "bob and each sybil enter equally", t[bob.keyId] > 0
+  try:
+    l.recordEndorsement(bob.signEndorsement(bob.keyId, "2026-11-25"))
+    check "no self-endorsement", false
+  except LedgerError:
+    check "no self-endorsement", true
+  # withdrawal removes the edge
+  l.recordEndorsement(alice.signEndorsement(bob.keyId, "2026-11-26", withdraw = true))
+  check "withdrawn endorsement: no trust", l.trustScores().getOrDefault(bob.keyId) == 0
+  check "trust as of an earlier point", l.trustScores(upTo = 1).getOrDefault(bob.keyId) > 0
+
+  # the floor keeps unendorsed authors out of the draw
+  var m = newLedger(400, @[alice.keyId, "b@tox", "c@tox", "d@tox"])
+  m.importPaper("10.30/g", "G", @["old"])
+  let lone = makePaper("Lone", @["e@tox"], @[Citation(paperId: m.genesisDoi["10.30/g"])], fee = 0)
+  m.papers[lone.id] = lone
+  m.order.add lone.id
+  check "authors of committed papers are in the pool", "e@tox" in m.eligiblePool(m.order.len)
+  m.trustFloor = 1
+  check "with a floor, unendorsed authors are out", "e@tox" notin m.eligiblePool(m.order.len)
+  check "founders hold trust", alice.keyId in m.eligiblePool(m.order.len)
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

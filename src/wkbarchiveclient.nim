@@ -123,6 +123,12 @@ proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committ
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
   (j["reviews"].getElems, j{"committed"}.getBool, j{"history"}.getStr)
 
+proc trustOf*(archive, key: string): tuple[trust, unit, floor: int64; eligible: bool] =
+  ## A key's IDEBT trust on this archive, out of `unit`, and the floor.
+  let j = callJson(archive & "/trust?key=" & encodeUrl(key))
+  (j["trust"].getBiggestInt, j["unit"].getBiggestInt, j["floor"].getBiggestInt,
+   j["eligible"].getBool)
+
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
   for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:

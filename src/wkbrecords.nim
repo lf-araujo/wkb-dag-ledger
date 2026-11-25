@@ -26,8 +26,10 @@ const
   rkRevocation* = "dag-revocation"
   rkRevision* = "dag-revision"
   rkHistory* = "dag-history"
+  rkEndorsement* = "dag-endorsement"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
-                  rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory]
+                  rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
+                  rkEndorsement]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -51,7 +53,8 @@ const emptyRoot* = ""
 proc genesisRecord*(l: Ledger): JsonNode =
   %*{"t": rkGenesis, "supply": l.supply, "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
-     "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin}
+     "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
+     "trustFloor": l.trustFloor}
 
 proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
@@ -91,6 +94,10 @@ proc historyRecord*(id: Identity; paperId: PaperId; address: string): JsonNode =
   ## The review history of an accepted paper, signed by an author.
   %*{"t": rkHistory, "paperId": paperId, "document": address, "signer": id.keyId,
      "signature": id.sign(historyText(paperId, address))}
+
+proc endorsementRecord*(e: Endorsement): JsonNode =
+  %*{"t": rkEndorsement, "endorser": e.endorser, "endorsed": e.endorsed,
+     "issued": e.issued, "withdraw": e.withdraw, "signature": e.signature}
 
 proc revocationRecord*(r: Revocation): JsonNode =
   %*{"t": rkRevocation, "key": r.key, "issued": r.issued, "reason": r.reason,
@@ -177,6 +184,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
     g.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
     g.fieldMin = j{"fieldMin"}.getInt(defaultFieldMin)
+    g.trustFloor = j{"trustFloor"}.getBiggestInt(0)
     l = g
     "genesis: " & $g.founders.len & " founders"
   of rkDeclaration:
@@ -214,6 +222,12 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkEndorsement:
+    let e = Endorsement(endorser: j.str("endorser"), endorsed: j.str("endorsed"),
+                        issued: j.str("issued"), withdraw: j{"withdraw"}.getBool,
+                        signature: j.str("signature"))
+    l.recordEndorsement(e)
+    (if e.withdraw: "endorsement withdrawn: " else: "endorsement: ") & e.endorsed
   of rkHistory:
     let pid = j.str("paperId")
     l.recordHistory(pid, j.str("document"), j.str("signer"), j.str("signature"))

@@ -43,6 +43,10 @@ const
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   defaultFieldMin* = 3 * defaultDrawSize ## FIELD_MIN: a field's own pool, after
                                          ## conflicts, needed to draw from it alone
+  trustUnit* = 1_000_000_000_000_000'i64 ## all the trust there is (IDEBT's 1.0)
+  trustSelfShare* = 10                   ## % an expanded path keeps (SELF_SHARE)
+  trustMaxDepth* = 10                    ## MAX_DEPTH
+  trustMinRatio* = 100_000'i64           ## MIN_RATIO (1e-10 of trustUnit)
   reviewPoolId* = "pool:reviews"       ## where anonymous reviewers' pay goes,
                                        ## until it can be paid unlinkably
   commonPoolId* = "pool:common"        ## shares nobody can claim (authors of
@@ -108,11 +112,22 @@ type
     extensions*: int            ## extension draws so far
     candidates*: seq[string]    ## the drawn candidate set; empty = waiting
     byField*: bool              ## drawn from the paper's field, not everyone
+    trustAt*: int               ## endorsements on the ledger when drawn (the
+                                ## trust floor is evaluated with those only)
     revision*: int              ## 0 as submitted, then 1, 2, ... per revision
     previous*: seq[Review]      ## reviews of the earlier versions, in order
     responses*: seq[string]     ## per revision: the authors' response letter
                                 ## (archive address, "" if none)
     history*: seq[PaperId]      ## the earlier versions' ids, oldest first
+
+  Endorsement* = object
+    ## "I vouch for this researcher as a reviewer" (IDEBT's endorsement), or
+    ## its withdrawal; signed by the endorser.
+    endorser*: string           ## key id
+    endorsed*: string           ## key id
+    issued*: string             ## ISO date
+    withdraw*: bool
+    signature*: string
 
   Revision* = object
     ## The authors' answer to a send-back: a new version of a pending paper,
@@ -168,6 +183,9 @@ type
     drawSize*: int                       ## K, candidates per draw
     drawMin*: int                        ## minimum pool after conflicts
     fieldMin*: int                       ## FIELD_MIN (0: never route by field)
+    endorsements*: seq[Endorsement]      ## in the order recorded
+    trustFloor*: int64                   ## least IDEBT trust to be drawn (in
+                                         ## trustUnit parts; 0: no floor)
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -298,16 +316,118 @@ proc missingSignoffs*(l: Ledger; p: Paper): seq[string] =
 # the paper itself and the seed. Every peer computes the same set, and
 # anyone can verify it later from the registration's `height`.
 
-proc eligiblePool*(l: Ledger; height: int): seq[string] =
+# -- IDEBT: bounded trust from the founders along endorsements -------------------
+# The design's reference algorithm (docs/design.org, "IDEBT"), on the DAG:
+# the seeds are the founders, an agent is an ORCID iD (an undeclared
+# identity is its own agent), its keys are the keys declared for it, and
+# the trust edges are the endorsements in force. A fixed budget flows from
+# the seeds and is split at every hop, so a clique of Sybils never holds
+# more than the one honest endorsement that let it in. Integer parts of
+# `trustUnit`, so every peer computes the same numbers exactly.
+
+proc signEndorsement*(id: Identity; endorsed, issued: string; withdraw = false): Endorsement =
+  result = Endorsement(endorser: id.keyId, endorsed: endorsed, issued: issued,
+                       withdraw: withdraw)
+  result.signature = id.sign("wkb-dag endorsement\nendorser " & result.endorser &
+    "\nendorsed " & endorsed & "\nissued " & issued & "\nwithdraw " & $withdraw)
+
+proc endorsementText*(e: Endorsement): string =
+  "wkb-dag endorsement\nendorser " & e.endorser & "\nendorsed " & e.endorsed &
+    "\nissued " & e.issued & "\nwithdraw " & $e.withdraw
+
+proc recordEndorsement*(l: var Ledger; e: Endorsement) =
+  ## Record an endorsement (or its withdrawal). Signed by the endorser,
+  ## whose key is not revoked; not of oneself.
+  if e.endorser == e.endorsed: raise newException(LedgerError, "one cannot endorse oneself")
+  if not verify(e.endorser, e.endorsementText, e.signature):
+    raise newException(LedgerError, "endorsement signature does not verify")
+  if l.isRevoked(e.endorser): raise newException(LedgerError, "endorsement by a revoked key")
+  if l.requireSignatures and not l.declarations.hasKey(e.endorser):
+    raise newException(LedgerError, "the endorser's key is not declared")
+  l.endorsements.add e
+
+proc agentOf(l: Ledger; key: string): string =
+  ## The agent behind a key: its declared ORCID iD, else the key itself.
+  if l.declarations.hasKey(key): "orcid:" & l.declarations[key].orcid else: key
+
+proc trustScores*(l: Ledger; upTo = -1): Table[string, int64] =
+  ## IDEBT trust of every identity reached, from the first `upTo`
+  ## endorsements (all with -1). The total never exceeds `trustUnit`.
+  let n = if upTo < 0: l.endorsements.len else: min(upTo, l.endorsements.len)
+  # the endorsements in force: the latest word of each endorser on each key
+  var edges: Table[string, seq[string]]
+  var state: Table[(string, string), bool]
+  for i in 0 ..< n:
+    let e = l.endorsements[i]
+    state[(e.endorser, e.endorsed)] = not e.withdraw
+  for (pair, active) in state.pairs:
+    if active and not l.isRevoked(pair[0]) and not l.isRevoked(pair[1]):
+      edges.mgetOrPut(pair[0], @[]).add pair[1]
+  for k in edges.keys.toSeq:
+    edges[k].sort()
+  type Path = object
+    chain: seq[string]
+    ratio: int64
+    primary: bool
+  var paths: seq[Path]
+  proc children(targets: seq[string]; parent: Path; budget: int64; res: var seq[Path]) =
+    ## Split `budget` over the targets' agents, then over each agent's keys.
+    var agents: OrderedTable[string, seq[string]]
+    for t in targets:
+      if t notin parent.chain and not l.isRevoked(t):
+        agents.mgetOrPut(l.agentOf(t), @[]).add t
+    if agents.len == 0: return
+    let perAgent = budget div agents.len
+    for _, keys in agents:
+      for k in keys:
+        res.add Path(chain: parent.chain & k, ratio: perAgent div keys.len)
+  # the setting node: expanded once into the seeds
+  let root = Path(chain: @[], ratio: trustUnit)
+  var seeds = l.founders
+  seeds.sort()
+  children(seeds, root, trustUnit * (100 - trustSelfShare) div 100, paths)
+  var reached: seq[string]
+  for depth in 1 .. trustMaxDepth:
+    # each endpoint not yet expanded: its highest-ratio open path
+    var best: OrderedTable[string, int]
+    for i, p in paths:
+      if p.primary or p.chain.len != depth or p.ratio < trustMinRatio: continue
+      let endpoint = p.chain[^1]
+      if endpoint in reached: continue
+      if not best.hasKey(endpoint) or paths[best[endpoint]].ratio < p.ratio:
+        best[endpoint] = i
+    var expanding: seq[(string, int)]
+    for endpoint, i in best: expanding.add (endpoint, i)
+    expanding.sort()
+    if expanding.len == 0: break
+    for (endpoint, i) in expanding:
+      reached.add endpoint
+      let p = paths[i]
+      let give = p.ratio * (100 - trustSelfShare) div 100
+      var born: seq[Path]
+      if edges.hasKey(endpoint): children(edges[endpoint], p, give, born)
+      var given = 0'i64
+      for c in born: given += c.ratio
+      paths[i].ratio = p.ratio - given            # keeps SELF_SHARE (and any rest)
+      paths[i].primary = true
+      paths.add born
+  for p in paths:
+    if p.chain.len > 0:
+      result[p.chain[^1]] = result.getOrDefault(p.chain[^1]) + p.ratio
+
+proc eligiblePool*(l: Ledger; height: int; trustAt = -1): seq[string] =
   ## Identities with reviewing stake at `height`: founders and authors of
   ## the first `height` committed papers. On a signed ledger only key ids
-  ## (names cannot sign). Sorted, without repeats.
-  ## (Next: the trust floor and a recent liveness record.)
+  ## (names cannot sign). With a trust floor, only those whose IDEBT trust
+  ## (from the first `trustAt` endorsements) reaches it. Sorted, no repeats.
   var pool = l.founders
   for i in 0 ..< min(height, l.order.len):
     for a in l.papers[l.order[i]].authors:
       if a notin pool: pool.add a
   if l.requireSignatures: pool.keepItIf(it.isKeyId)
+  if l.trustFloor > 0:
+    let trust = l.trustScores(trustAt)
+    pool.keepItIf(trust.getOrDefault(it) >= l.trustFloor)
   pool.sorted
 
 proc conflictsOf*(l: Ledger; p: Paper; height: int): seq[string] =
@@ -343,12 +463,12 @@ proc fieldOf*(l: Ledger; p: Paper; height: int): seq[string] =
         result.addAuthors(q)
         break
 
-proc drawPool(l: Ledger; p: Paper; height: int): tuple[pool: seq[string]; byField: bool] =
+proc drawPool(l: Ledger; p: Paper; height: int; trustAt = -1): tuple[pool: seq[string]; byField: bool] =
   ## Who can be drawn: the eligible pool minus conflicts -- only the
   ## paper's field when that field alone reaches FIELD_MIN, else everyone.
   let conflicts = l.conflictsOf(p, height)
   var everyone: seq[string]
-  for id in l.eligiblePool(height):
+  for id in l.eligiblePool(height, trustAt):
     if id notin conflicts: everyone.add id
   if l.fieldMin > 0:
     let near = l.fieldOf(p, height)
@@ -356,16 +476,16 @@ proc drawPool(l: Ledger; p: Paper; height: int): tuple[pool: seq[string]; byFiel
     if field.len >= l.fieldMin: return (field, true)
   (everyone, false)
 
-proc routedByField*(l: Ledger; p: Paper; height: int): bool =
-  l.drawPool(p, height).byField
+proc routedByField*(l: Ledger; p: Paper; height: int; trustAt = -1): bool =
+  l.drawPool(p, height, trustAt).byField
 
-proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int): seq[string] =
+proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int; trustAt = -1): seq[string] =
   ## The drawable pool (field or everyone, see `drawPool`) in draw order:
   ## each member ranked by hash(seed, member), so nobody (the author
   ## included) can steer the order, and an extension draw is simply the
   ## next members.
   var ranked: seq[(string, string)]
-  for id in l.drawPool(p, height).pool:
+  for id in l.drawPool(p, height, trustAt).pool:
     ranked.add ($secureHash("wkb-dag draw\n" & seed & "\n" & id), id)
   ranked.sort()
   ranked.mapIt(it[1])
@@ -376,20 +496,21 @@ proc drawCandidates*(l: Ledger; reg: var Registration): bool =
   ## paper waits rather than going out with weak anonymity.
   if reg.seed.len == 0: reg.seed = reg.paper.id
   let height = if reg.candidates.len > 0: reg.height else: l.order.len
-  let order = l.drawOrder(reg.paper, reg.seed, height)
+  if reg.candidates.len == 0: reg.trustAt = l.endorsements.len
+  let order = l.drawOrder(reg.paper, reg.seed, height, reg.trustAt)
   if order.len < l.drawMin:
     reg.candidates.setLen 0
     return false
   reg.height = height
   reg.candidates = order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
-  reg.byField = l.routedByField(reg.paper, height)
+  reg.byField = l.routedByField(reg.paper, height, reg.trustAt)
   true
 
 proc verifyDraw*(l: Ledger; reg: Registration): bool =
   ## Recompute the candidate set from the registration's height, seed and
   ## extensions; true if it matches the one recorded.
   if reg.candidates.len == 0: return true
-  let order = l.drawOrder(reg.paper, reg.seed, reg.height)
+  let order = l.drawOrder(reg.paper, reg.seed, reg.height, reg.trustAt)
   reg.candidates == order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
 
 proc extendDraw*(l: var Ledger; paperId: PaperId) =

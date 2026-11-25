@@ -37,6 +37,7 @@
 ##   POST   /records                     append one record (422 if refused)
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
+##   GET    /trust?key=KEYID             a key's IDEBT trust, and the floor
 ##   GET    /lookup?doi=DOI | ?dagid=ID  the committed paper a citation names
 ##   GET    /reviews?paper=ID            the review records of a paper (pending
 ##                                       or committed), from the log
@@ -278,6 +279,12 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         await req.errorReply(Http404, "not on the DAG"); return
       await req.jsonReply(Http200, %*{"paperId": pid, "doi": doi,
                                       "reviewed": not a.ledger.papers[pid].imported})
+    of "trust":
+      let key = req.queryParam("key")
+      let score = a.ledger.trustScores().getOrDefault(key)
+      await req.jsonReply(Http200, %*{"key": key, "trust": score,
+        "unit": trustUnit, "floor": a.ledger.trustFloor,
+        "eligible": a.ledger.trustFloor == 0 or score >= a.ledger.trustFloor})
     of "keys":
       let orcid = req.queryParam("orcid")
       var keys: seq[string]

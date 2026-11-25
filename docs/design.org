@@ -792,12 +792,12 @@ No internal topology can amplify the entry mass.
 The gap, as for packages: IDEBT says /whom to trust/, not /whether the
 results follow from the code and data/. That is §4.
 
-* Tasks: trust redesign [2/8]
+* Tasks: trust redesign [4/8]
 - [X] Reviewing stake = committed paper or genesis membership (=founders=), not a balance (fixes the faucet Sybil hole); test: three faucet identities cannot review
 - [X] Typed status edges (=retracts=, =supersedes=, =corrects=, =concern=, =resolves=) with who-may-issue rules, =status= query, synced with the ledger; =retractionFromBib= issues an edge
 - [ ] =dag-status=, =dag-citedby=, =dag-bib= show paper status and warn on citing a retracted paper
-- [ ] Endorsement and declaration records; IDEBT reviewer weights computed locally after =dag-sync=
-- [ ] Trust floor for the eligible pool; acceptance = 3 distinct ring signatures from the candidate set
+- [X] Endorsement records (signed, withdrawable) and IDEBT trust computed from the ledger (=trustScores=): seeds = founders, agents = ORCID iDs grouping their declared keys, integer parts of =trustUnit= so every peer gets the same numbers; the archive answers =/trust?key==
+- [X] Trust floor for the eligible pool (=trustFloor=, set at genesis; 0 = off): only identities whose IDEBT trust reaches it can be drawn; a draw records how many endorsements it used (=trustAt=) so it stays verifiable. Acceptance = 3 distinct ring signatures from the candidate set (done with the ring reviews)
 - [ ] =dag-review= never runs babel blocks; sandboxed reproduction with an optional =reproduced= attestation
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
