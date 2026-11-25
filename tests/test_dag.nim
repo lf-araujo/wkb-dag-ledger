@@ -153,8 +153,10 @@ block:
 }
 """)
   let ret = l.retractionFromBib(retBib, @["bob@tox"])
-  check "retraction created", ret.title.startsWith("RETRACTION:")
-  check "retraction links to p2", ret.citations[0].paperId == p2.id
+  check "retraction is an edge", ret.kind == skRetracts
+  check "retraction targets p2", ret.target == p2.id
+  check "p2 now retracted", l.status(p2.id) == psRetracted
+  check "p2 still on the DAG", l.isCommitted(p2.id)
 
   # dangling edges: a .bib entry with no dagid and no genesis DOI is skipped
   let bib3 = parseBib("""
@@ -203,6 +205,88 @@ block:
   check "alice paid full fee", l.balances["alice@tox"] == aliceBefore - 10
   check "elder earned cited portion", l.balances["elder@tox"] == elderBefore + 7
   check "bob earned reviewer reward", l.balances["bob@tox"] == bobBefore + 1
+
+# -- stake: a faucet balance is not stake (the Sybil hole) ---------------------
+block:
+  var l = newLedger(1000, @["alice@tox"])
+  l.importPaper("10.9/genesis", "G9", @["elder@tox"])
+  let p = makePaper("Sybil Target", @["alice@tox"],
+                    @[Citation(paperId: l.genesisDoi["10.9/genesis"])])
+  l.submit(p)
+  var rejected = 0
+  for sybil in ["s1@tox", "s2@tox", "s3@tox"]:
+    l.faucet(sybil)
+    try:
+      l.addReview(p.id, Review(paperId: p.id, reviewerId: sybil, verdict: rvAccept))
+    except LedgerError:
+      inc rejected
+  check "three faucet identities cannot review", rejected == 3
+  check "author of a committed paper has stake", l.hasStake("elder@tox")
+
+# -- reviewer pay: every completed review, not only acceptances ----------------
+block:
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox", "erin@tox"])
+  l.importPaper("10.8/genesis", "G8", @["elder@tox"])
+  let p = makePaper("Pay Test", @["alice@tox"],
+                    @[Citation(paperId: l.genesisDoi["10.8/genesis"])])
+  l.submit(p)
+  for r in ["bob@tox", "carol@tox", "dave@tox"]:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+  l.addReview(p.id, Review(paperId: p.id, reviewerId: "erin@tox", verdict: rvReject))
+  let erinBefore = l.balances["erin@tox"]
+  var reg = l.pending[0]
+  l.commit(reg)
+  check "rejecting reviewer is paid too", l.balances["erin@tox"] > erinBefore
+
+# -- status edges: who may issue what ------------------------------------------
+block:
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
+  l.importPaper("10.7/genesis", "G7", @["elder@tox"])
+  let g = l.genesisDoi["10.7/genesis"]
+  proc commitPaper(l: var Ledger; title: string; authors: seq[string];
+                   cites: seq[PaperId]): Paper =
+    result = makePaper(title, authors, cites.mapIt(Citation(paperId: it)))
+    l.submit(result)
+    for r in ["alice@tox", "bob@tox", "carol@tox", "dave@tox"]:
+      if r notin authors:
+        l.addReview(result.id, Review(paperId: result.id, reviewerId: r, verdict: rvAccept))
+    var reg = l.pending[^1]
+    l.commit(reg)
+  let v1 = l.commitPaper("Result v1", @["alice@tox"], @[g])
+  check "fresh paper is current", l.status(v1.id) == psCurrent
+
+  try:
+    l.addStatusEdge(StatusEdge(kind: skCorrects, target: v1.id, issuers: @["bob@tox"]))
+    check "non-author cannot correct", false
+  except LedgerError:
+    check "non-author cannot correct", true
+  l.addStatusEdge(StatusEdge(kind: skCorrects, target: v1.id, issuers: @["alice@tox"],
+                             reason: "typo in table 2"))
+  check "author corrects", l.status(v1.id) == psCorrected
+
+  try:
+    l.addStatusEdge(StatusEdge(kind: skConcern, target: v1.id, issuers: @["bob@tox"]))
+    check "one person cannot raise a concern", false
+  except LedgerError:
+    check "one person cannot raise a concern", true
+  l.addStatusEdge(StatusEdge(kind: skConcern, target: v1.id,
+                             issuers: @["bob@tox", "carol@tox", "dave@tox"]))
+  check "quorum raises a concern", l.status(v1.id) == psUnderConcern
+  l.addStatusEdge(StatusEdge(kind: skResolves, target: v1.id,
+                             issuers: @["bob@tox", "carol@tox", "dave@tox"]))
+  check "quorum resolves it", l.status(v1.id) == psCorrected
+
+  let v2 = l.commitPaper("Result v2", @["alice@tox"], @[g, v1.id])
+  l.addStatusEdge(StatusEdge(kind: skSupersedes, target: v1.id,
+                             issuers: @["alice@tox"], replacement: v2.id))
+  check "superseded by v2", l.status(v1.id) == psSuperseded
+  try:
+    l.addStatusEdge(StatusEdge(kind: skRetracts, target: v2.id, issuers: @["bob@tox"]))
+    check "one non-author cannot retract", false
+  except LedgerError:
+    check "one non-author cannot retract", true
+  discard l.retract(v2.id, @["bob@tox", "carol@tox", "dave@tox"], "misconduct")
+  check "quorum retracts", l.status(v2.id) == psRetracted
 
 # -- faucet: new author bootstrap ----------------------------------------------
 block:

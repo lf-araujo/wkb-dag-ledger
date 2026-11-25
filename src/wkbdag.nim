@@ -14,8 +14,13 @@
 ##   - Papers are committed in order; citations must point to already-
 ##     committed papers, so the graph is acyclic by construction.
 ##   - A paper is committed when >= 3 distinct reviewers accept it.
-##   - The registration fee is distributed to the cited papers' authors.
-##   - Retractions are new nodes linked to the retracted paper.
+##     Reviewing needs stake: a founding member, or an author of a
+##     committed paper (a coin balance alone is not stake).
+##   - The registration fee is distributed to the cited papers' authors
+##     and to every reviewer who completed a review, whatever the verdict.
+##   - Status (retracted, superseded, corrected, under concern) is a typed
+##     edge to the paper, with rules on who may issue it; nothing is
+##     mutated or removed.
 ##   - The genesis registry maps DOIs to DAG IDs for papers imported
 ##     from the traditional publishing system.
 
@@ -55,6 +60,27 @@ type
     paper*: Paper
     reviews*: seq[Review]
 
+  StatusKind* = enum
+    skRetracts = "retracts"     ## the paper is withdrawn
+    skSupersedes = "supersedes" ## a new version replaces it
+    skCorrects = "corrects"     ## an erratum; the paper stands
+    skConcern = "concern"       ## expression of concern, until resolved
+    skResolves = "resolves"     ## lifts the open concerns
+
+  StatusEdge* = object
+    kind*: StatusKind
+    target*: PaperId            ## the paper the status applies to
+    issuers*: seq[string]       ## identities issuing the edge
+    reason*: string
+    replacement*: PaperId       ## skSupersedes: the new (committed) version
+
+  PaperStatus* = enum
+    psCurrent = "current"
+    psCorrected = "corrected"
+    psSuperseded = "superseded"
+    psUnderConcern = "under concern"
+    psRetracted = "retracted"
+
   LedgerError* = object of CatchableError
 
   Ledger* = object
@@ -64,6 +90,8 @@ type
     pending*: seq[Registration]          ## submitted, awaiting reviews
     supply*: int                         ## total coins minted
     genesisDoi*: Table[string, PaperId]  ## DOI -> DAG ID (imported papers)
+    founders*: seq[string]               ## genesis members (reviewing stake)
+    edges*: seq[StatusEdge]              ## status edges, in issue order
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -118,11 +146,11 @@ proc submit*(l: var Ledger; p: Paper) =
   l.pending.add Registration(paper: p)
 
 proc hasStake*(l: Ledger; identity: string): bool =
-  ## Anti-gaming: a reviewer must have at least one committed paper on
-  ## the DAG (or be a founding member with a genesis balance). This
-  ## prevents sybil attacks -- fake identities created just to review
-  ## the attacker's own papers.
-  if l.balances.getOrDefault(identity, 0) > 0: return true
+  ## Anti-gaming: a reviewer must be a founding member or an author of a
+  ## committed paper. A coin balance is NOT stake: the faucet gives every
+  ## new identity coins, so counting balances would let three fresh
+  ## identities commit a paper together.
+  if identity in l.founders: return true
   for _, p in l.papers:
     if identity in p.authors: return true
   false
@@ -161,15 +189,17 @@ proc readyToCommit*(l: Ledger; reg: Registration): bool =
 
 proc commit*(l: var Ledger; reg: var Registration) =
   ## Accept a paper onto the DAG: burn the fee from the first author, split
-  ## it between the cited authors and the accepting reviewers, and drop the
-  ## pending registration. Raises LedgerError on too few acceptances.
+  ## it between the cited authors and every reviewer who completed a review
+  ## (any verdict but abstain: paying only acceptances would bias reviewers
+  ## towards accepting), and drop the pending registration. Raises
+  ## LedgerError on too few acceptances.
   if not l.readyToCommit(reg):
     raise newException(LedgerError,
       "not enough acceptances: " & $reg.acceptCount & "/" & $minReviewers)
   let p = reg.paper
   l.balances[p.authors[0]] = l.balances.getOrDefault(p.authors[0], 0) - p.fee
   # split the fee: (100 - reviewerShare)% to cited authors,
-  #                reviewerShare% to the accepting reviewers
+  #                reviewerShare% to the reviewers
   let citedPortion = p.fee * (100 - reviewerShare) div 100
   let reviewPortion = p.fee - citedPortion
   if p.citations.len > 0 and citedPortion > 0:
@@ -178,10 +208,10 @@ proc commit*(l: var Ledger; reg: var Registration) =
       let cited = l.papers[c.paperId]
       for a in cited.authors:
         l.balances[a] = l.balances.getOrDefault(a, 0) + share
-  # reward the accepting reviewers (incentivizes participation)
+  # reward every completed review, whatever the verdict
   var reviewers: seq[string]
   for r in reg.reviews:
-    if r.verdict == rvAccept and r.reviewerId notin reviewers:
+    if r.verdict != rvAbstain and r.reviewerId notin reviewers:
       reviewers.add r.reviewerId
   if reviewers.len > 0 and reviewPortion > 0:
     let rShare = reviewPortion div reviewers.len
@@ -200,6 +230,7 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
   ## A fresh ledger; a genesis supply is split evenly among the founding
   ## identities (their starting stake against sybil reviewers).
   result.supply = initialSupply
+  result.founders = identities
   if identities.len > 0 and initialSupply > 0:
     let share = initialSupply div identities.len
     for id in identities:
@@ -291,13 +322,81 @@ proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
   l.balances[fromId] = bal - amount
   l.balances[toId] = l.balances.getOrDefault(toId, 0) + amount
 
-proc retraction*(l: var Ledger; retractedId: PaperId; authors: seq[string];
-                 reason: string): Paper =
-  ## Create and commit a retraction node citing the retracted paper; the
-  ## citation's DOI field carries the reason.
-  let retracted = l.papers[retractedId]
-  result = makePaper("RETRACTION: " & retracted.title, authors,
-                     @[Citation(paperId: retractedId, doi: reason)])
+# -- status edges: retraction, new version, correction, concern -------------
+proc quorum(l: Ledger; target: Paper; issuers: seq[string]): bool =
+  ## At least `minReviewers` distinct staked identities, none an author.
+  var seen: seq[string]
+  for i in issuers:
+    if i notin seen and i notin target.authors and l.hasStake(i):
+      seen.add i
+  seen.len >= minReviewers
+
+proc allAuthors(target: Paper; issuers: seq[string]): bool =
+  issuers.len > 0 and issuers.allIt(it in target.authors)
+
+proc addStatusEdge*(l: var Ledger; e: StatusEdge) =
+  ## Record a status edge after checking who may issue it:
+  ##   retracts    -- the paper's authors, or a quorum of staked non-authors
+  ##   supersedes  -- the paper's authors; the replacement must be committed
+  ##                  and share an author
+  ##   corrects    -- the paper's authors
+  ##   concern     -- a quorum of staked non-authors
+  ##   resolves    -- a quorum of staked non-authors; needs an open concern
+  if not l.papers.hasKey(e.target):
+    raise newException(LedgerError, "status edge on an unregistered paper: " & e.target)
+  if e.issuers.len == 0:
+    raise newException(LedgerError, "status edge without issuers")
+  let target = l.papers[e.target]
+  let ok = case e.kind
+    of skRetracts: allAuthors(target, e.issuers) or l.quorum(target, e.issuers)
+    of skSupersedes, skCorrects: allAuthors(target, e.issuers)
+    of skConcern, skResolves: l.quorum(target, e.issuers)
+  if not ok:
+    raise newException(LedgerError, "not allowed to issue '" & $e.kind &
+      "' on " & e.target[0 ..< min(8, e.target.len)])
+  if e.kind == skSupersedes:
+    if not l.papers.hasKey(e.replacement):
+      raise newException(LedgerError, "replacement is not committed: " & e.replacement)
+    if not l.papers[e.replacement].authors.anyIt(it in target.authors):
+      raise newException(LedgerError, "replacement shares no author with the paper")
+  if e.kind == skResolves:
+    var open = 0
+    for x in l.edges:
+      if x.target == e.target:
+        if x.kind == skConcern: inc open
+        elif x.kind == skResolves: open = 0
+    if open == 0:
+      raise newException(LedgerError, "no open concern to resolve")
+  l.edges.add e
+
+proc statusEdges*(l: Ledger; id: PaperId): seq[StatusEdge] =
+  ## The edges on one paper, in issue order.
+  for e in l.edges:
+    if e.target == id: result.add e
+
+proc status*(l: Ledger; id: PaperId): PaperStatus =
+  ## The paper's current status. Precedence: retracted > under concern >
+  ## superseded > corrected > current. A later `resolves` lifts concerns.
+  var retracted, superseded, corrected, concern: bool
+  for e in l.statusEdges(id):
+    case e.kind
+    of skRetracts: retracted = true
+    of skSupersedes: superseded = true
+    of skCorrects: corrected = true
+    of skConcern: concern = true
+    of skResolves: concern = false
+  if retracted: psRetracted
+  elif concern: psUnderConcern
+  elif superseded: psSuperseded
+  elif corrected: psCorrected
+  else: psCurrent
+
+proc retract*(l: var Ledger; retractedId: PaperId; issuers: seq[string];
+              reason: string): StatusEdge =
+  ## Retract a committed paper (a `retracts` edge; the paper stays).
+  result = StatusEdge(kind: skRetracts, target: retractedId, issuers: issuers,
+                      reason: reason)
+  l.addStatusEdge(result)
 
 # -- BibTeX integration: the citation graph extracts itself --------------------
 proc citationsFromBib*(l: Ledger; bib: BibFile): seq[Citation] =
@@ -338,11 +437,13 @@ proc bibEntryFor*(l: Ledger; p: Paper): BibEntry =
     result.fields["doi"] = p.citations[0].doi
 
 proc retractionFromBib*(l: var Ledger; bib: BibFile;
-                        authors: seq[string]): Paper =
+                        issuers: seq[string]): StatusEdge =
   ## Detect a retraction entry in a .bib file (has a `retracts` field)
-  ## and create the retraction node.
+  ## and record the `retracts` edge. The entry's title (or DOI) is the
+  ## reason.
   for e in bib:
     let retracts = e.bibRetracts()
     if retracts.len > 0 and l.isCommitted(retracts):
-      return l.retraction(retracts, authors, e.bibDoi())
+      let reason = e.fields.getOrDefault("title", e.bibDoi())
+      return l.retract(retracts, issuers, reason)
   raise newException(LedgerError, "no valid retraction entry in .bib file")

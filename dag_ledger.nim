@@ -45,8 +45,13 @@ proc ledgerJson(l: Ledger): JsonNode =
   for id, bal in l.balances: balances[id] = newJInt(bal)
   var genesis = newJObject()
   for doi, pid in l.genesisDoi: genesis[doi] = newJString(pid)
+  var edges = newJArray()
+  for e in l.edges:
+    edges.add %*{"kind": $e.kind, "target": e.target, "issuers": e.issuers,
+                 "reason": e.reason, "replacement": e.replacement}
   %*{"t": "dag-ledger", "papers": papers, "balances": balances, "genesis": genesis,
-     "order": l.order.mapIt(newJString(it))}
+     "order": l.order.mapIt(newJString(it)), "founders": l.founders,
+     "edges": edges}
 
 proc citationsOf(j: JsonNode): seq[Citation] =
   for c in j["citations"]:
@@ -113,10 +118,17 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
     for k, v in j["balances"]: l.balances[k] = v.getInt()
     for k, v in j["genesis"]: l.genesisDoi[k] = v.getStr()
     for o in j["order"]: l.order.add o.getStr()
+    for f in j{"founders"}.getElems(): l.founders.add f.getStr()
+    for e in j{"edges"}.getElems():
+      l.edges.add StatusEdge(kind: parseEnum[StatusKind](e["kind"].getStr()),
+                             target: e["target"].getStr(),
+                             issuers: e["issuers"].mapIt(it.getStr()),
+                             reason: e{"reason"}.getStr(),
+                             replacement: e{"replacement"}.getStr())
     ledger = l
     dagReady = true
     app.msg = "dag: synced (" & $l.papers.len & " papers)"
-  except KeyError:
+  except KeyError, ValueError:
     app.msg = "dag: malformed dag-ledger message"
 
 proc dagStatus(app: App; connected: bool; base: Color): Color =
