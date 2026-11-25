@@ -32,6 +32,7 @@
 ##   POST   /records                     append one record (422 if refused)
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
+##   GET    /lookup?doi=DOI | ?dagid=ID  the committed paper a citation names
 ##   PUT    /blobs/HASH                  store bytes whose BLAKE2b-256 is HASH
 ##   GET    /blobs/HASH                  the bytes (application/octet-stream)
 ##   HEAD   /blobs/HASH                  200 if held, 404 if not
@@ -187,6 +188,19 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
                                         "result": what})
       else:
         await req.errorReply(Http405, "GET or POST")
+    of "lookup":
+      let doi = req.queryParam("doi")
+      let dagid = req.queryParam("dagid")
+      var pid = ""
+      if doi.len > 0 and a.ledger.genesisDoi.hasKey(doi): pid = a.ledger.genesisDoi[doi]
+      elif dagid.len > 0 and a.ledger.isCommitted(dagid): pid = dagid
+      elif doi.len > 0:
+        for id, p in a.ledger.papers:          # a committed paper cited by DOI
+          for c in p.citations:
+            if c.doi == doi and a.ledger.isCommitted(c.paperId): pid = c.paperId
+      if pid.len == 0:
+        await req.errorReply(Http404, "not on the DAG"); return
+      await req.jsonReply(Http200, %*{"paperId": pid, "doi": doi})
     of "keys":
       let orcid = req.queryParam("orcid")
       var keys: seq[string]

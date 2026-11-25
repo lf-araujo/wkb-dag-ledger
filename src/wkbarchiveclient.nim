@@ -105,6 +105,12 @@ proc pullLedger*(archive: string): tuple[ledger: Ledger; height: int; root: stri
   result.height = records.len
   result.root = root
 
+proc lookupCitation*(archive: string; doi = ""; dagid = ""): string =
+  ## The DAG paper id a DOI or a dag id names on this archive, "" if none.
+  let q = if doi.len > 0: "doi=" & encodeUrl(doi) else: "dagid=" & encodeUrl(dagid)
+  try: callJson(archive & "/lookup?" & q)["paperId"].getStr
+  except ArchiveError: ""
+
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
   for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:
