@@ -140,7 +140,9 @@ proc claimable*(archive, tag: string): seq[tuple[paperId, seed: string; amount: 
 proc revealedOf*(archive, paperId: string): seq[tuple[tag, key, orcid: string]] =
   ## The reviewers of a published paper who have claimed their pseudonyms.
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
-  for tag, v in j{"revealed"}.getFields:
+  let revealed = j{"revealed"}
+  if revealed.isNil or revealed.kind != JObject: return
+  for tag, v in revealed.pairs:
     result.add (tag, v{"key"}.getStr, v{"orcid"}.getStr)
 
 proc keysFor*(archive, orcid: string): seq[string] =
