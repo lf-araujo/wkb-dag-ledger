@@ -1,0 +1,621 @@
+#+TITLE: wkb-dag-ledger: design
+#+STARTUP: nohideblocks
+
+Design notes for the citation DAG: the manuscript-to-publication workflow
+and the trust design. The package overview is in =README.org=;
+the paper outline is in =docs/dag-paper-outline.org=.
+
+* Workflow: from manuscript to publication
+The collaborative tools (wkb-collab, wkb-org-tracked) and the DAG should
+be one workflow, not two products. An author writes, asks co-authors to
+review, and when that cycle closes asks for publication, which starts
+reviewer finding and peer review. Every step reaches the other people as
+a request in their editor. Moving from manuscript to publication is then
+just the next request, through the same inbox, with the same review
+tools.
+
+** Stages
+#+begin_example
+ draft ──► co-author review ──► sign-off ──► submit ──► reviewer finding
+   ▲            (rounds)          (all          │        & invitations
+   │               │             authors)       ▼              │
+   └── revise ◄────┘                        peer review ◄──────┘
+                                  (rounds)  │       │
+                    revise & resubmit ◄─────┘       ▼
+                                                 commit ──► announce
+                                                            (bib dagid,
+                                                             nanopub)
+#+end_example
+
+1. *Draft* — one author, local; nothing is sent.
+2. *Co-author review* — the author requests review from the co-authors
+   named in =#+AUTHOR=. Each co-author is notified, takes a copy, edits
+   and comments in CriticMarkup (directly in org, or in Word through the
+   otd round trip) and sends it back. The author resolves and can run more
+   rounds. Co-author review is identified: everyone knows who said what.
+3. *Sign-off* — each co-author approves a specific content hash. This
+   is /authorship consent/: at present anyone can put anyone in
+   =#+AUTHOR= and send them coins. =dag-submit= should require every
+   listed author's sign-off on the hash being submitted.
+4. *Submit* — the signed-off hash enters =pending=, paying the fee.
+5. *Reviewer assignment, by rule* — from submission on, the author has no
+   say in who reviews. A deterministic rule, seeded by the paper hash,
+   draws a /candidate set/ from the eligible pool, minus conflicts (see
+   "Assignment by rule" below). Every candidate is notified; the first
+   ones to take it up review, until the required number is reached.
+6. *Peer review, anonymous* — the same CriticMarkup review buffer as
+   stage 2, plus a verdict (=accept=, =reject=, =sendback=, =abstain=) and
+   the optional =reproduced= attestation (§4). Reviews are signed but not
+   identified (see "Anonymous review" below). =sendback= returns the paper
+   to the author; the revision is a new hash that supersedes the pending
+   one, and goes back to the same candidate set, so the same anonymous
+   reviewers can answer.
+7. *Commit* — the weighted threshold (§2) is met, fees flow, and the
+   paper is on the DAG.
+8. *Announce* — write =dagid= into the authors' =.bib=; later, the
+   nanopub export.
+
+Co-author review and peer review share one request format, one inbox and
+one review buffer. They differ in three ways: /who/ is asked (named
+co-authors, or a candidate set chosen by rule), /what the verdict means/
+(a sign-off, or an acceptance), and /whether the reviewer is identified/
+(co-authors yes, peer reviewers no).
+
+** What this needs
+*** Identities instead of names
+Reviewer identity is currently =git user.name=, and =dag-review= takes
+any reviewer id as an argument, so anyone can review as anyone. Requests
+need an address and responses need to be verifiable, so:
+- an identity is a key pair (the Tox key, or a signing key declared
+  against it, as in the IDEBT declaration record);
+- =#+AUTHOR= names resolve to identities through the address book;
+- sign-offs, invitation answers and reviews are signed.
+
+*** A persistent request channel
+wkb-collab today is one live session at a time: =collabBroadcast=
+reaches the peers in that session and silently drops otherwise. Requests
+must reach a specific person, who may be offline:
+- an *address book* of Tox friends (key, name, ORCID optional);
+- *addressed messages* to one contact, not a broadcast to a session;
+- *store and forward*: an outgoing request queue retried until
+  delivered and acknowledged. Tox has no offline storage, so both ends
+  must be online at the same time. Delivery can be relayed through a
+  mutual contact later if this proves too slow.
+
+This is generic messaging, so it belongs in wkb-collab, next to
+=registerCollabHandler=. wkb-dag-ledger defines the request kinds and the
+stage machine.
+
+*** An inbox in the editor
+One place for all requests, whichever package sent them: core already
+has the generic picker (=registerPicker= / =openPicker=) and the
+clickable status circle (=gStatusCircleClick=).
+- the status circle shows a count of open requests; clicking it opens
+  the inbox picker;
+- choosing a request opens it (the manuscript copy),
+  with accept / decline / respond actions;
+- the same through the control socket, so agents can drive it.
+
+*** Anonymous review: signed, not identified
+Anonymous peer review gives the best papers, so it is the rule. A review
+must still be /signed/: the ledger has to know that it came from an
+eligible, non-conflicted reviewer, and that no one reviewed twice. It must
+not know /which/ one.
+
+The constraint: nothing on the ledger is secret. Anyone can fetch any
+record, so if the rule picked exactly three reviewers, everyone could
+read off who they are. Hence:
+- The rule picks a larger, public *candidate set* (size =K=, e.g. 3× the
+  number of reviews needed). Authors can see the set; that is the
+  anonymity set.
+- Each review is signed with a *linkable ring signature* over the
+  candidate set's keys. Anyone can check that it came from one of the
+  candidates; the link tag shows when two reviews came from the same
+  candidate (so one review per candidate per paper, and the same
+  reviewer is recognised across revision rounds) without saying who.
+- The candidate set is built from public data only (keys, eligibility,
+  conflicts), so every peer derives the same set and can check the ring.
+- A reviewer may later claim a review on purpose (by revealing the
+  link tag's secret); nobody else can.
+
+Consequences for the rest of the design:
+- *Weights (§2):* per-reviewer weights would identify the reviewer, so
+  trust enters at eligibility (the pool holds only identities above a
+  trust floor) and accepted reviews count equally within the ring.
+- *Rewards:* paying the reviewer share to a named identity breaks
+  anonymity. Paying only /accepting/ reviewers (the current code) also
+  biases reviewers towards accepting. Pay every completed review, whatever
+  the verdict, and pay it unlinkably: the ledger issues a blind token per
+  completed review, which the reviewer redeems later into their own
+  balance (Chaum-style blind signatures). Until that exists, the reviewer
+  share could go to a common pool instead.
+- *Fetching leaks:* if a reviewer downloads the paper only when they take
+  it up, whoever serves it learns which candidate reviewed. So the paper
+  is pushed to /every/ candidate with the request, and nobody fetches it
+  on demand.
+- *Small networks:* the anonymity set can be no bigger than the eligible
+  pool after conflicts. Below a minimum =K=, the paper waits rather than
+  going out with weak anonymity.
+
+*** Assignment by rule, field routing behind a threshold
+Assignment is by rule from the moment of submission. The rule:
+1. *Eligible pool:* identities with reviewing stake (§1), above the
+   trust floor, with an inbox reachable in the last N days.
+2. *Conflicts removed:* the paper's authors, their co-authors on
+   committed papers, and anyone who signed off on this paper.
+3. *Field routing, only above a threshold:* while the network is small,
+   the candidate set is drawn from the whole pool, not by field.
+   Routing by field (citation-graph proximity, as =suggestReviewers=
+   computes it now, or declared areas) switches on only when the
+   field's own pool, after conflicts, is at least =FIELD_MIN= (a few
+   times =K=). Below that, the field pool is topped up from the nearest
+   fields, then from the whole network.
+4. *Draw:* =K= candidates, pseudo-randomly, seeded by the paper hash, so
+   the draw is reproducible and the author cannot steer it by resubmitting
+   the same paper (a changed paper is a new hash, recorded as
+   superseding, and keeps the original draw).
+5. *Replacement:* if too few candidates take it up within the deadline,
+   a second draw extends the set; the ring for later reviews is the
+   extended set.
+
+Parameters to settle: =K=, the number of reviews needed, =FIELD_MIN=,
+the deadline, and what "field" is (citation proximity alone, or with
+declared areas).
+
+*** A minimal ledger on each machine
+The full ledger will become enormous: every descriptor, citation edge,
+review, declaration and endorsement across the whole network. A reviewer's
+computer should hold only what that person needs, and check it rather
+than trust it. Two roles:
+- *Archive peers* hold the full ledger and compute the derived state: the
+  IDEBT trust scores, eligible pools, candidate draws. Anyone can run one
+  (a lab, a library, a society); there is no special authority. IDEBT is
+  deterministic (see the reference section), so each archive publishes a
+  /state root/ (a Merkle root over the ledger and the derived state), and
+  two honest archives with the same records publish the same root.
+- *Light peers* (the default, in every editor) keep a minimal ledger and
+  ask archives for the rest, with Merkle proofs against a state root.
+
+What a light peer keeps:
+| Kept locally                              | Why                                          |
+|-------------------------------------------+----------------------------------------------|
+| Own keys, declarations, endorsements      | Identity; signing                            |
+| Requests to and from me, with their state | The inbox                                    |
+| Candidate sets I am in, and their papers  | Reviewing (pushed to me, see above)          |
+| My own papers: descriptors, reviews, edges | Authoring; sign-offs; revisions             |
+| Descriptors of papers my =.bib= cites      | =dag-bib=, =dag-submit= (citations must exist) |
+| Status edges on those papers              | Warn on citing a retracted paper             |
+| Latest state roots from several archives  | Verifying everything fetched                 |
+
+Everything else (=dag-citedby= for someone else's paper, the reviewer
+pool, full history) is fetched on demand with a proof and can be dropped
+afterwards.
+
+Trust in archives: a light peer asks several archives (say 3) for the
+current root. Agreement means the answer can be used; disagreement means
+some archive is wrong or missing records, and because the state is
+deterministic anyone can find out which. One honest archive in the set is
+enough to expose a lie.
+
+=dag-sync= changes meaning: today it copies a whole ledger from a session
+peer; for a light peer it becomes "refresh my roots, my inbox and the
+records I keep". A full copy is =dag-sync --archive=.
+
+*** One request record
+#+begin_example
+request {
+  id, kind,          # coauthor-review | signoff | review-invite | review | decision
+  from, to,          # identities (keys); for peer review `to` is the candidate set
+  paper,             # content hash; DAG id once committed
+  round,             # 1, 2, … within the stage
+  due,               # optional deadline
+  status,            # open | accepted | declined | answered | withdrawn | expired
+  body,              # CriticMarkup comments, verdict, attestation
+  sig                # signature by `from`; a linkable ring signature for peer reviews
+}
+#+end_example
+Requests are not ledger entries. The ledger records only what the stages
+produce: sign-offs (with submit), reviews and verdicts, commits and
+status edges.
+
+** Proposed verbs
+Names to settle; the split follows the package boundary.
+| Verb                      | Package       | Does                                             |
+|---------------------------+---------------+--------------------------------------------------|
+| =contacts=, =contact-add= | wkb-collab    | Address book (Tox friend by key)                 |
+| =inbox=                   | wkb-collab    | Open the request picker                          |
+| =request-review=          | wkb-dag-ledger | Ask the co-authors (stage 2), new round each time |
+| =signoff=                 | wkb-dag-ledger | Approve the current content hash (stage 3)        |
+| =dag-submit=              | wkb-dag-ledger | Now requires all sign-offs; starts stage 5        |
+| =dag-candidates=          | wkb-dag-ledger | Show (and verify) the candidate set of a paper    |
+| =dag-review=              | wkb-dag-ledger | Answer a review request; signed with the ring, no reviewer id |
+| =manuscript-status=       | wkb-dag-ledger | The stage, round and open requests for this buffer |
+
+** Decisions
+- *Peer review is anonymous:* signed, not identified (linkable ring
+  signature over a public candidate set).
+- *Co-author review is identified.*
+- *Edits are always CriticMarkup,* in co-author and peer review alike:
+  each reviewer edits a copy and sends it back. No synchronous (live)
+  co-editing in the review flow for now.
+- *Assignment is by rule* once a paper is submitted; the author does not
+  pick reviewers. Routing by field area switches on only when a field's
+  pool passes a size threshold; until then candidates come from the whole
+  network.
+
+** Open questions
+- Values for =K=, reviews needed, =FIELD_MIN= and the deadline.
+- What defines a field: citation proximity alone, or declared areas too?
+- Reviewer rewards: blind tokens, or a common pool until they exist?
+
+* Cartouche: the review app
+Because =otd-import= round-trips Word so well, reviewers need not use
+wkbenchless at all. The reviewer client is *Cartouche*
+(=keybase://team/fastsem/cartouche=, built with Merenda): a small window
+with two piles, one above the other, split by a horizontal divider.
+Papers move down the cartouche, and the app does the rest.
+
+** The window
+#+begin_example
+┌─────────────────────────────────────────────┐
+│  Awaiting review                            │
+│                                             │
+│  ▢ Draft: VETSA LGCM …                      │
+│    co-author · L. Araujo · round 2          │
+│  ▢ Twin study of …                          │
+│    peer review · round 1 · due 3 Dec        │
+│                                             │
+├──────────── drag down when done ────────────┤
+│  Reviewed and returned                      │
+│                                             │
+│  ✓ Growth curves in …                       │
+│    peer review · accept · recorded on DAG   │
+│  ✓ Draft: CLPM of …                         │
+│    co-author · sent back to the author      │
+├─────────────────────────────────────────────┤
+│  0000-0002-…  (ORCID)  key ✓  3 archives ✓  │
+└─────────────────────────────────────────────┘
+#+end_example
+
+- *Awaiting review* (top): co-author requests and peer-review requests
+  together, each tagged with its kind, round and deadline. It /is/ the
+  inbox, outside the editor.
+- *Open:* double-click a card. The app makes a working copy (once) of
+  the paper as =.docx= (=otd-export=), with the review form built in as
+  fields: verdict, =reproduced= attestation, summary for the author,
+  confidential note. Co-author copies carry only the fields that apply
+  (comments; sign-off yes/no). It opens in Word.
+- *Review:* in Word, as usual: tracked changes and comments on the text,
+  values in the fields. Every edit returns as CriticMarkup; there is no
+  live co-editing.
+- *Return:* drag the card down onto /Reviewed and returned/. The app
+  takes the saved working copy itself, then:
+  1. matches it to its request (paper hash and round, stored in the
+     document);
+  2. imports it: tracked changes and comments → CriticMarkup, fields →
+     the review record; refuses, saying why, if a required field is
+     empty;
+  3. shows a one-line summary to confirm (e.g. "Accept · 14 comments ·
+     reproduced: yes — send?"), since a signed review cannot be taken
+     back;
+  4. signs and routes it:
+     - *co-author review:* signed with the identified key, sent back to
+       the author;
+     - *peer review:* author metadata stripped, ring-signed over the
+       candidate set, the verdict sent to the DAG.
+- *Reviewed and returned* (bottom): the reviewer's history, with the
+  state of each item (sent, delivered, recorded on the DAG, paper
+  committed or sent back). A =sendback= that comes back as a new round
+  reappears on top.
+- *Status bar:* identity, key, whether the archives agree on the state
+  root, and whether the app is online.
+- *Later:* dragging the =.docx= out to the desktop and back in, once
+  Merenda supports native drag and drop (today it drags only within the
+  window).
+
+** Identity: an ORCID-linked key held by the app
+On first run the app creates a key pair, keeps the private key, and
+links the public key to the reviewer's ORCID iD. That link is the
+/declaration/ record in the trust design (identity ↔ key). Two ways to
+make the link checkable, to evaluate:
+- the reviewer signs in to ORCID once (OAuth), and the app records a
+  signed statement that this ORCID controls this key;
+- the reviewer adds the key fingerprint to their public ORCID record (as
+  a link or external identifier), so anyone can check it without asking
+  ORCID's servers anything beyond reading a public page.
+
+ORCID helps beyond the link itself:
+- *Sybil resistance:* an ORCID iD with a publication history is costly to
+  fake, so ORCID-linked keys are a natural part of the eligible pool and
+  a sensible basis for the genesis set (§1).
+- *Conflicts:* co-authorship can be read from ORCID works as well as from
+  the DAG, which matters while the DAG is still small.
+
+Anonymity holds: candidates' ORCIDs are public (they define the
+anonymity set), but the ring signature does not say which candidate wrote
+a review. Key loss: the paper outline already proposes social recovery
+(k-of-n trusted contacts); a new key is declared against the same ORCID
+and the old one revoked.
+
+** What it needs, beyond the workflow
+- *Fields in the docx.* =otd-import= reads tracked changes and comments
+  but not Word fields yet. Content controls (=w:sdt=, one tag per field)
+  are the natural carrier: typed, lockable, and they keep their tag
+  through edits. The request match (paper hash, round) goes in a custom
+  document property. It must be the same for every candidate, or it
+  would identify the reviewer.
+- *A headless review core.* The ledger (=src/wkbdag.nim=), the BibTeX
+  bridge, the request and signature code, and the otd import/export have
+  to build without the editor, as a library shared by the wkbenchless
+  packages and the app. =org_tracked.nim= is written against the
+  editor's =App= today, so it needs a split.
+- *pandoc.* =otd-import= shells out to pandoc; the app has to bundle it
+  or find it.
+- *Metadata hygiene.* A =.docx= carries the author's name in its
+  properties and on every tracked change and comment. For peer review
+  the app replaces them before anything is signed.
+- *Light peer inside.* The app holds the minimal ledger, the keys and
+  the state roots, so it is the whole reviewer client.
+
+* Design review: what to change
+These notes began as a critique of a decentralised /package/ manager
+(DAG + torrent + trust ring + community confirmation). Most of it carries
+over to publishing, because the two share the same problem: deciding who
+to trust without a central authority. The items below keep what applies
+to the citation DAG and drop what does not.
+
+** Principle: the DAG holds trust decisions, not papers
+The ledger records /who vouched for what, and whether it still stands/:
+paper descriptors (content hash, title, authors, citation edges), reviews,
+and status edges (retraction, correction, new version). The paper body
+travels separately (collab channel today, any store later) and is checked
+against the hash. Even so, the full ledger grows with the whole
+literature, so most machines hold only a minimal slice of it (see "A
+minimal ledger on each machine" in the workflow section).
+
+** 1. Sybil reviewers: the current stake check does not stop them
+*Hole in the current code.* =hasStake= (=src/wkbdag.nim=) accepts any
+identity with a balance > 0, and =faucet= gives every new identity 5
+coins. So three freshly made identities each hold stake and can commit a
+paper together. The faucet amount being small does not help: what they
+buy is not coins but a commit.
+
+What to adopt, in order of rigour:
+- *Minimum:* stake for /reviewing/ means a committed paper or genesis
+  membership, not a balance. Faucet coins pay a fee; they do not make
+  you a reviewer.
+- *Better:* reviewer weight from an IDEBT-style trust budget (see the
+  reference section). A fixed budget flows from a genesis set along
+  endorsement edges and is split at each hop, so a clique of Sybils can
+  never hold more trust than the one honest edge that let them in.
+- *Strongest:* negative feedback. When a paper is retracted for
+  misconduct, the trust of the reviewers who accepted it decays.
+
+The genesis set is the part no algorithm fixes. It is a governance
+decision: keep it small, public, and revocable. The genesis registry
+already exists (DOI → DAG id for =dag-import=); its authors are the
+natural seed candidates.
+
+** 2. Acceptance: trust at eligibility, not per vote
+=minReviewers = 3= counts reviewers equally, and reviewers choose
+themselves (anyone in the live session can review). With anonymous review
+(see the workflow section), per-reviewer weights would identify the
+reviewer, so trust enters earlier:
+- only identities above a trust floor (IDEBT weight, §1) are in the
+  eligible pool;
+- the candidate set is drawn by rule from that pool, minus conflicts;
+- acceptance needs at least 3 distinct ring signatures (distinct link
+  tags) from the candidate set, counted equally.
+
+Independence can be read off the DAG itself: no co-authorship with the
+submitting authors. =suggestReviewers= already measures citation-graph
+proximity; once the network is large enough it routes by field, and its
+co-author information supplies the conflicts.
+
+** 3. Retraction, correction and new-version edges
+*Hole in the current code.* =retraction= makes an ordinary paper node,
+titled ="RETRACTION: …"=, that cites the retracted paper. Any authors can
+make one, nothing marks the target as retracted, and the reason is
+stored in the citation's =doi= field.
+
+Make status a typed edge, not a paper:
+- =retracts= — only the original authors, or a weighted reviewer quorum,
+  can issue it.
+- =supersedes= — a new version; the old one stays, the new one is
+  current.
+- =corrects= — an erratum; the paper stands.
+- =concern= — an expression of concern: a provisional flag that takes
+  precedence over the acceptance until it is resolved.
+
+Clients treat these as states: =dag-status= and =dag-citedby= show them,
+and =dag-bib= warns when a =.bib= cites a retracted paper. The DAG stays
+append-only; it gains invalidation edges.
+
+** 4. Reproducibility attestation
+In the package setting, "I checked the source" means little unless the
+build is reproducible. The publishing equivalent: "I reviewed the paper"
+says nothing about whether the results come from the stated code and
+data. A literate =.org= paper is well placed to fix this:
+- The descriptor records hashes of the source, data, and lockfiles
+  (=renv.lock=, R and package versions).
+- A review can carry an optional =reproduced: yes/no= attestation: the
+  reviewer re-ran the babel blocks and got the same results.
+- Later this could feed the weighting: a reproduced acceptance counts
+  more than one that was only read.
+
+** 5. Reviewing code safely
+A paper submitted for review carries executable babel blocks. Running
+them on a reviewer's machine runs a stranger's code. =dag-review= should
+never run blocks on its own, and the reproduction step in §4 should run
+inside a sandbox (namespaces / Landlock, no network, read-only except for
+a scratch directory).
+
+** Not carried over
+- /Torrent as the content layer/ — papers are small; the collab channel
+  is enough. Revisit only for large datasets.
+- /Install-time and runtime sandboxing/ (=post_install= hooks, daemons)
+  — no counterpart in publishing.
+- /Buckaroo, Capivara, DPM/ — package-manager prior art, not relevant
+  to the paper.
+
+** Downstream: nanopublications as a venue for finished papers
+Nanopublications are not a model for the ledger. They are built around
+atomic RDF assertions (fact-level claims checked and linked one by one),
+which is the wrong unit for a reviewed paper, and the RDF/registry stack
+is far heavier than the DAG needs.
+
+They may be a good place to /announce/ a paper once it has been
+committed: a nanopublication whose assertion points at the paper (DAG
+id, content hash, DOI if any), with the review outcome in its
+provenance. The paper and its reviews stay on the DAG; the nanopub
+network only makes it findable outside wkbenchless. That speaks to the
+adoption problem in §8 of the paper outline (no indexing, no citation
+economy). Later work, after the trust redesign: a =dag-export-nanopub=
+verb on committed papers.
+
+** Related work to add to the paper
+Cite nanopublications in §7 of =docs/dag-paper-outline.org= as a
+contrast: signed, content-addressed, immutable, replicated without
+consensus, but at the level of individual claims and with no review
+step. Cite IDEBT as the source of the trust bound used in §1.
+SLSA/Sigstore-style provenance belongs there too if §4 is built.
+
+* Reference: IDEBT
+The trust algorithm behind §1 and §2. It comes from the nanopub
+registries, but nothing in it depends on RDF or nanopublications: it
+needs only three kinds of record (a /setting/ naming the seed agents, a
+/declaration/ binding an agent to a key, an /endorsement/ adding a trust
+edge), and invalidation edges that remove declarations or endorsements
+before the run. Check the details against the primary source before
+citing them.
+
+** IDEBT: Iterative Declaration-Endorsement Bounded Trust
+Runs periodically on each peer (in nanopub, on each registry).
+
+*** Parameters
+#+begin_example
+Seed agents:  {A, B, C}   ← from the Setting
+Total budget: 1.0         ← fixed, not per agent
+SELF_SHARE:   0.1         ← each agent keeps 10%
+MAX_DEPTH:    10          ← trust paths stop at 10 hops
+MIN_RATIO:    1e-10       ← paths below this are pruned
+#+end_example
+
+*** Algorithm
+1. *Initialise:* one root path at the setting node, =ratio = 1.0=,
+   =primary = false=.
+2. *Trust edges* =N=: =((a,k),(a',k')) ∈ N= iff =(a,k)= endorsed a
+   declaration of =(a',k')=.
+3. *Expand depth by depth.* At each depth, for each endpoint not yet
+   reached, take its highest-ratio non-primary path above =MIN_RATIO=,
+   and expand it:
+   #+begin_example
+   for each endorsed child (a', k') of end(p):
+       child_ratio = p.ratio × (1 − SELF_SHARE) / n_agents / n_keys
+       add path (chain(p) · (a', k'), child_ratio, primary = false)
+   p.ratio   ← p.ratio × SELF_SHARE
+   p.primary ← true
+   #+end_example
+
+A path with ratio 0.5 that endorses 3 agents gives each
+=0.5 × 0.9 / 3 = 0.15= and keeps =0.5 × 0.1 = 0.05=.
+
+*** Why it works
+- *Ratio conservation:* \(\sum_{p} p.\mathrm{ratio} \le 1\) at all
+  times. Expansion moves =(1 − SELF_SHARE) × p.ratio= from parent to
+  children and creates nothing. This is the Sybil bound: the trust
+  reaching an attacker's whole sub-graph is capped by the honest edge
+  that entered it.
+- *Bounded path set:* \(|\mathrm{paths}| \le 1 + |\mathrm{seed\ declarations}| + |\mathrm{endorsements}|\).
+  Linear, and it never fetches endorsements from keys not reached above
+  =MIN_RATIO=.
+- *Determinism:* the same setting and the same records give the same
+  paths, scores and trust-state hash on every peer. Anyone can
+  recompute and check; no consensus needed. (For the DAG: every peer can
+  derive reviewer weights locally after =dag-sync=.)
+
+*** Scoring and quotas
+#+begin_example
+for each account (a, k) reached by a primary path:
+    ratio(a,k) = Σ { p.ratio : p ends at (a,k) }
+    quota(a,k) = clamp(GLOBAL_QUOTA × ratio(a,k), MIN_QUOTA, MAX_QUOTA)
+for each key k:
+    status(k) = "approved" if exactly one agent claims it, else "contested"
+#+end_example
+Accounts never reached above =MIN_RATIO= get zero quota and cannot
+publish.
+
+*** Worked Sybil example
+#+begin_example
+Seed: Alice (ratio 1.0). Alice endorses Bob and 99 Sybils.
+  Bob:         1.0 × 0.9 / 100 = 0.009
+  each Sybil:  1.0 × 0.9 / 100 = 0.009
+  Alice keeps: 1.0 × 0.1       = 0.1        total 1.0 ✓
+The 99 Sybils now endorse each other in a clique. Each expansion only
+splits what a Sybil already holds, so the clique's total stays ≤ 0.891,
+the mass that entered from Alice.
+#+end_example
+No internal topology can amplify the entry mass.
+
+*** IDEBT compared with EigenTrust
+|             | EigenTrust                              | IDEBT                                      |
+|-------------+-----------------------------------------+--------------------------------------------|
+| Trust source | Damped iteration from a seed set       | Single-pass tree expansion from the seed   |
+| Sybil bound | Empirical (damping helps, no guarantee) | Formal (ratio conservation)                |
+| Determinism | Converges asymptotically                | Exact and finite                           |
+| Cost        | O(iterations × edges)                   | O(1 + seeds + endorsements)                |
+| Revocation  | Re-run the whole iteration              | Invalidated edges pruned before expansion  |
+
+** Other Sybil-resistance approaches
+| Approach         | Core idea                                                  |
+|------------------+------------------------------------------------------------|
+| EigenTrust       | Damped PageRank from pre-trusted peers                     |
+| SybilGuard       | Random walks; dense Sybil regions are rarely entered       |
+| Endorsement caps | Each key may endorse only a few others, with a cooldown    |
+| Proof-of-cost    | Each identity burns a resource; N Sybils cost N times more |
+
+** Mapping IDEBT records to the citation DAG
+| IDEBT record              | Citation DAG                                                      |
+|---------------------------+-------------------------------------------------------------------|
+| Setting (seed agents)     | Genesis set (authors from the genesis registry)                   |
+| Declaration (agent ↔ key) | Author identity ↔ Tox key                                         |
+| Endorsement               | "I vouch for this researcher as a reviewer"                       |
+| Invalidation              | Revoking a declaration (lost key) or an endorsement               |
+| Quota                     | Submissions / reviews per period (replaces faucet as Sybil limit) |
+
+The gap, as for packages: IDEBT says /whom to trust/, not /whether the
+results follow from the code and data/. That is §4.
+
+* Tasks: trust redesign [0/7]
+- [ ] Reviewing stake = committed paper or genesis membership, not a balance (fixes the faucet Sybil hole); test: three faucet identities cannot commit a paper
+- [ ] Typed status edges (=retracts=, =supersedes=, =corrects=, =concern=) with who-may-issue rules; =dag-status=, =dag-citedby=, =dag-bib= show them
+- [ ] Endorsement and declaration records; IDEBT reviewer weights computed locally after =dag-sync=
+- [ ] Trust floor for the eligible pool; acceptance = 3 distinct ring signatures from the candidate set
+- [ ] =dag-review= never runs babel blocks; sandboxed reproduction with an optional =reproduced= attestation
+- [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
+- [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
+
+* Tasks: workflow alignment [0/13]
+- [ ] Identities: key pairs instead of =git user.name=; =#+AUTHOR= names resolve through the address book; =dag-review= stops taking a reviewer id
+- [ ] wkb-collab: address book, addressed messages, store-and-forward queue with acknowledgements
+- [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
+- [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
+- [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; sign-off on a content hash; =dag-submit= requires all sign-offs
+- [ ] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw on timeout; =dag-candidates= verifies it
+- [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
+- [ ] Anonymous reviews: linkable ring signatures over the candidate set; one review per link tag; same tag across revision rounds
+- [ ] Reviewer rewards: pay every completed review (not only accepts), unlinkably (blind tokens or a common pool)
+- [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
+- [ ] Archive peers: full ledger, derived state, published state root
+- [ ] Push the paper to every candidate with the request (no on-demand fetch while under review)
+- [ ] Paper outline §5: replace "reviewer discovery is manual" with the request workflow
+
+* Tasks: later — review app (Cartouche) [1/8]
+- [ ] Headless review core: ledger, bib, requests, signatures and otd import/export build without the editor
+- [ ] Review form as docx content controls; request match (paper hash, round) as a custom property identical for all candidates; =otd-export= writes them, =otd-import= reads them into the review record
+- [X] Window (Cartouche): two stacked piles; double-click opens the working copy in Word; drag down returns it (store and window in =fastsem/cartouche=)
+- [ ] On return: match, import, check required fields, confirm, sign, route
+- [ ] Routing: co-author reviews signed and returned to the author; peer reviews ring-signed and sent to the DAG
+- [ ] Identity: key pair created and held by the app, linked to ORCID (OAuth statement or fingerprint on the public record); recovery and revocation
+- [ ] Strip author metadata (document properties, change and comment authors) before a peer review is signed
+- [ ] Status: item states in the reviewed pile; archive agreement and online state in the status bar

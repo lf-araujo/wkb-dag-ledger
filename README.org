@@ -14,3 +14,6 @@ committed after three reviewers accept it. Citations come from the paper's
 =dag-citedby=, =dag-bib=, =dag-sync=.
 
 The paper describing it, and the task list, is in =docs/dag-paper-outline.org=.
+The design (manuscript-to-publication workflow, Sybil-resistant reviewing,
+retraction edges, reproducibility) and its task lists are in =docs/design.org=.
+
