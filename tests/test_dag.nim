@@ -818,44 +818,52 @@ block:
   except LedgerError:
     check "no reviews after withdrawal", true
 
-# -- the DAG funder: genesis allocation, the treasury, signed transfers -------------
+# -- the DAG funder: genesis allocation, the treasury under a funders' quorum ------
 block:
-  let funder = newIdentity("0000-0002-1825-0097")
-  let buyer = newIdentity("0000-0002-1694-233X")
-  var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"], funder.keyId, 500)
-  check "the funder's allocation is in the treasury", l.balances[treasuryId] == 500 * coinUnit
+  let f1 = newIdentity("0000-0002-1825-0097")
+  let f2 = newIdentity("0000-0002-1694-233X")
+  let f3 = newIdentity("0000-0001-5109-3700")
+  let buyer = newIdentity("0000-0002-9079-593X")
+  var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"],
+                    @[f1.keyId, f2.keyId, f3.keyId], 500)
+  check "the funders' allocation is in the treasury", l.balances[treasuryId] == 500 * coinUnit
   check "on top of the founders' supply", l.supply == 560 * coinUnit and
     l.balances["bob@tox"] == 20 * coinUnit
+  check "the default quorum is a majority", l.funderQuorum == 2
   # the common pool is the treasury: an inaugural paper's cited share lands there
   let p = makePaper("Inaugural", @["bob@tox"], @[], references = @[Reference(text: "x")])
   l.submit(p)
-  for r in ["carol@tox", "dave@tox", "bob@tox"]:
-    if r != "bob@tox": l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
   l.founders.add "erin@tox"
-  l.addReview(p.id, Review(paperId: p.id, reviewerId: "erin@tox", verdict: rvAccept))
+  for r in ["carol@tox", "dave@tox", "erin@tox"]:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
   var reg = l.pending[0]
   l.commit(reg)
   check "unclaimable shares go to the treasury", l.balances[treasuryId] == 507 * coinUnit
-  # selling coins: the funder signs a transfer from the treasury
+  # selling coins: a quorum of funders signs a transfer from the treasury
   let amount = 50 * coinUnit
+  let sig1 = (f1.keyId, f1.signTransfer(treasuryId, buyer.keyId, amount, 1))
+  let sig2 = (f2.keyId, f2.signTransfer(treasuryId, buyer.keyId, amount, 1))
+  let fake = (buyer.keyId, buyer.signTransfer(treasuryId, buyer.keyId, amount, 1))
   try:
-    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, buyer.keyId,
-                     buyer.signTransfer(treasuryId, buyer.keyId, amount, 1))
-    check "only the funder spends the treasury", false
+    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, [sig1])
+    check "one funder alone cannot spend the treasury", false
   except LedgerError:
-    check "only the funder spends the treasury", true
-  l.signedTransfer(treasuryId, buyer.keyId, amount, 1, funder.keyId,
-                   funder.signTransfer(treasuryId, buyer.keyId, amount, 1))
-  check "the funder sells coins", l.balances[buyer.keyId] == amount
+    check "one funder alone cannot spend the treasury", true
   try:
-    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, funder.keyId,
-                     funder.signTransfer(treasuryId, buyer.keyId, amount, 1))
+    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, [sig1, sig1, fake])
+    check "repeats and non-funders do not make a quorum", false
+  except LedgerError:
+    check "repeats and non-funders do not make a quorum", true
+  l.signedTransfer(treasuryId, buyer.keyId, amount, 1, [sig1, sig2])
+  check "a quorum of funders sells coins", l.balances[buyer.keyId] == amount
+  try:
+    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, [sig1, sig2])
     check "a transfer cannot be replayed", false
   except LedgerError:
     check "a transfer cannot be replayed", true
-  # an ordinary signed transfer, by the account's own key
-  l.signedTransfer(buyer.keyId, "bob@tox", coinUnit, 1, buyer.keyId,
-                   buyer.signTransfer(buyer.keyId, "bob@tox", coinUnit, 1))
+  # an ordinary transfer: the account's own key
+  l.signedTransfer(buyer.keyId, "bob@tox", coinUnit, 1,
+                   [(buyer.keyId, buyer.signTransfer(buyer.keyId, "bob@tox", coinUnit, 1))])
   check "a key transfers its own coins", l.balances[buyer.keyId] == amount - coinUnit
 
 if fails > 0:

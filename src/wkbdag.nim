@@ -202,7 +202,9 @@ type
                                          ## (archive address of the document)
     faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
     withdrawn*: seq[PaperId]             ## papers their authors took out of review
-    funder*: string                      ## the DAG funder's key: controls the treasury
+    funders*: seq[string]                ## the DAG funder's keys: together control the
+                                         ## treasury
+    funderQuorum*: int                   ## how many of them must sign a spend
     transferSeq*: Table[string, int]     ## per account: transfers made (replay guard)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
@@ -1065,15 +1067,20 @@ proc commit*(l: var Ledger; reg: var Registration) =
         discard l.drawCandidates(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
-proc newLedger*(initialSupply = 0; identities: seq[string] = @[]; funder = "";
-                funderAllocation = 0): Ledger =
+proc newLedger*(initialSupply = 0; identities: seq[string] = @[];
+                funders: seq[string] = @[]; funderAllocation = 0;
+                funderQuorum = 0): Ledger =
   ## A fresh ledger; a genesis supply of `initialSupply` whole coins is split
   ## evenly among the founding identities (their starting stake against
-  ## sybil reviewers). The DAG funder (`funder`, a key) controls the
-  ## treasury and receives `funderAllocation` whole coins into it at
+  ## sybil reviewers). The DAG funder's keys (`funders`) control the
+  ## treasury together: a spend needs `funderQuorum` of them (default: a
+  ## majority). The treasury receives `funderAllocation` whole coins at
   ## genesis, on top of that supply. Balances are kept in micro-coins.
   result.supply = (initialSupply + funderAllocation) * coinUnit
-  result.funder = funder
+  result.funders = funders
+  result.funderQuorum =
+    if funderQuorum > 0: min(funderQuorum, max(1, funders.len))
+    else: funders.len div 2 + 1
   if funderAllocation > 0:
     result.balances[treasuryId] = funderAllocation * coinUnit
   result.founders = identities
@@ -1207,23 +1214,32 @@ proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
 # -- status edges: retraction, new version, correction, concern -------------
 
 proc signedTransfer*(l: var Ledger; fromId, toId: string; amount, seq: int;
-                     signer, signature: string) =
-  ## A transfer as a ledger record: signed by the sender's key -- for the
-  ## treasury, by the funder's key -- numbered so it cannot be replayed
-  ## (`seq` must be the account's next number). This is how the funder
-  ## sells coins: payment off the ledger, a signed transfer from the
-  ## treasury on it.
-  let owner = if fromId == treasuryId: l.funder else: fromId
-  if owner.len == 0 or signer != owner:
-    raise newException(LedgerError, "only " &
-      (if fromId == treasuryId: "the DAG funder" else: "the account's own key") &
-      " can transfer from " & fromId)
-  if l.isRevoked(signer): raise newException(LedgerError, "transfer by a revoked key")
+                     signatures: openArray[(string, string)]) =
+  ## A transfer as a ledger record, numbered so it cannot be replayed (`seq`
+  ## must be the account's next number). From an account: signed by its own
+  ## key. From the treasury: signed by at least `funderQuorum` distinct
+  ## funder keys, each over the same transfer. This is how the treasury
+  ## sells coins: payment off the ledger, a signed transfer on it.
+  ## `signatures`: (signer key, signature) pairs.
   if seq != l.transferSeq.getOrDefault(fromId) + 1:
     raise newException(LedgerError, "transfer number " & $seq & " is not the next (" &
                        $(l.transferSeq.getOrDefault(fromId) + 1) & ")")
-  if not verify(signer, transferText(fromId, toId, amount, seq), signature):
-    raise newException(LedgerError, "transfer signature does not verify")
+  let text = transferText(fromId, toId, amount, seq)
+  var valid: seq[string]
+  for (signer, signature) in signatures:
+    let allowed = if fromId == treasuryId: signer in l.funders else: signer == fromId
+    if allowed and signer notin valid and not l.isRevoked(signer) and
+       verify(signer, text, signature):
+      valid.add signer
+  let needed = if fromId == treasuryId: max(1, l.funderQuorum) else: 1
+  if fromId == treasuryId and l.funders.len == 0:
+    raise newException(LedgerError, "this ledger has no DAG funder to spend the treasury")
+  if valid.len < needed:
+    raise newException(LedgerError,
+      (if fromId == treasuryId:
+         "the treasury needs " & $needed & " of the funders' " & $l.funders.len &
+         " signatures, " & $valid.len & " valid"
+       else: "a transfer must be signed by the account's own key"))
   l.transfer(fromId, toId, amount)
   l.transferSeq[fromId] = seq
 

@@ -298,15 +298,18 @@ by largest remainder, so no unit is lost.
 
 *** The DAG funder and the treasury
 Whoever funds the network (archives, development, operation) is the /DAG
-funder/, named by its key in the genesis record. It benefits in two ways:
+funder/, named in the genesis record by its keys -- several signers -- and
+a quorum (default: a majority). It benefits in two ways:
 - /A genesis allocation/: coins put into the treasury at genesis, on top of
   the founders' supply.
 - /The treasury/: shares nobody can claim (imported works' authors with no
   ORCID iD, the cited 70% of papers citing nothing on the DAG, rounding
-  remainders) go to the treasury account, which only the funder spends.
+  remainders) go to the treasury account, which only the funders spend,
+together.
 Spending is a signed transfer record (=dag-transfer=): from an account by
-its own key, from the treasury by the funder's key, numbered per account
-so a transfer cannot be replayed.
+its own key; from the treasury by at least a quorum of the funders' keys,
+each signing the same transfer (collected among them before posting);
+numbered per account so a transfer cannot be replayed.
 
 /Planned: selling coins./ Coins buy fees, so they are worth what a fee is
 worth. The treasury sells coins to institutions and, once that role

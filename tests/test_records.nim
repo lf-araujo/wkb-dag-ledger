@@ -72,10 +72,12 @@ block:
 
 # -- genesis with a funder replays to the same treasury ------------------------------
 block:
-  let funder = newIdentity("0000-0002-1825-0097")
-  let g = newLedger(100, @["a@tox", "b@tox"], funder.keyId, 300)
+  let f1 = newIdentity("0000-0002-1825-0097")
+  let f2 = newIdentity("0000-0002-1694-233X")
+  let g = newLedger(100, @["a@tox", "b@tox"], @[f1.keyId, f2.keyId], 300, funderQuorum = 2)
   let back = replay(@[genesisRecord(g)])
-  check "funder and allocation replay", back.funder == funder.keyId and
+  check "funders, quorum and allocation replay", back.funders == g.funders and
+    back.funderQuorum == 2 and
     back.balances.getOrDefault(treasuryId) == 300 * coinUnit and back.supply == g.supply
 
 if fails > 0:

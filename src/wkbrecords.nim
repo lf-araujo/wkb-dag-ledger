@@ -60,7 +60,7 @@ proc genesisRecord*(l: Ledger): JsonNode =
      "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
-     "trustFloor": l.trustFloor, "funder": l.funder,
+     "trustFloor": l.trustFloor, "funders": l.funders, "funderQuorum": l.funderQuorum,
      "funderAllocation": l.balances.getOrDefault(treasuryId) div coinUnit}
 
 proc declarationRecord*(d: Declaration): JsonNode =
@@ -116,11 +116,17 @@ proc claimRecord*(id: Identity; paperId, seed: PaperId; tag: string): JsonNode =
   %*{"t": rkClaim, "paperId": paperId, "tag": tag, "key": id.keyId,
      "proof": proof, "signature": signature}
 
-proc transferRecord*(id: Identity; fromId, toId: string; amount, seq: int): JsonNode =
-  ## A signed transfer of `amount` micro-coins; `fromId` is our key, or the
-  ## treasury when we are the funder; `seq` the account's next number.
+proc transferRecord*(fromId, toId: string; amount, seq: int;
+                     signatures: openArray[(string, string)]): JsonNode =
+  ## A transfer of `amount` micro-coins with its signatures -- one, the
+  ## account's own key's; for the treasury, a quorum of the funders' keys
+  ## (each made with signTransfer, collected among them) -- and the
+  ## account's next number `seq`.
+  var sigs = newJArray()
+  for (signer, signature) in signatures:
+    sigs.add %*{"signer": signer, "signature": signature}
   %*{"t": rkTransfer, "from": fromId, "to": toId, "amount": amount, "seq": seq,
-     "signer": id.keyId, "signature": id.signTransfer(fromId, toId, amount, seq)}
+     "signatures": sigs}
 
 proc withdrawRecord*(id: Identity; paperId: PaperId): JsonNode =
   ## An author takes a paper out of review.
@@ -214,8 +220,9 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
       if first: "the log must start with genesis" else: "genesis only once")
   case kind
   of rkGenesis:
-    var g = newLedger(j{"supply"}.getInt, j.strs("founders"), j{"funder"}.getStr,
-                      j{"funderAllocation"}.getInt)
+    var g = newLedger(j{"supply"}.getInt, j.strs("founders"),
+                      j{"funders"}.getElems.mapIt(it.getStr), j{"funderAllocation"}.getInt,
+                      j{"funderQuorum"}.getInt)
     g.requireSignatures = j{"requireSignatures"}.getBool
     g.byRule = j{"byRule"}.getBool
     g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
@@ -262,7 +269,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
   of rkTransfer:
     let (fromId, toId) = (j.str("from"), j.str("to"))
     let amount = j{"amount"}.getInt
-    l.signedTransfer(fromId, toId, amount, j{"seq"}.getInt, j.str("signer"), j.str("signature"))
+    var sigs: seq[(string, string)]
+    for x in j{"signatures"}.getElems:
+      sigs.add (x{"signer"}.getStr, x{"signature"}.getStr)
+    l.signedTransfer(fromId, toId, amount, j{"seq"}.getInt, sigs)
     "transferred " & formatCoins(amount) & " from " & fromId & " to " & toId
   of rkWithdraw:
     let pid = j.str("paperId")
