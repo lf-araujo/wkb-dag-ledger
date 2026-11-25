@@ -527,6 +527,21 @@ block:
   check "a three-author cited work creates no coins", after <= supply
   check "share held for the one ORCID iD", l.held.getOrDefault("0000-0002-1694-233X") > 0
 
+# -- how a cited paper's share is split between its authors -------------------------
+block:
+  check "one author takes all", authorShares(1, 100) == @[100]
+  check "two split evenly", authorShares(2, 100) == @[50, 50]
+  check "first and last a quarter each, the rest half", authorShares(4, 100) == @[25, 25, 25, 25]
+  check "five authors", authorShares(5, 120) == @[30, 20, 20, 20, 30]
+  check "never more than the share", block:
+    var ok = true
+    for n in 1 .. 12:
+      for share in [0, 1, 7, 10, 99]:
+        var t = 0
+        for x in authorShares(n, share): t += x
+        if t > share: ok = false
+    ok
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

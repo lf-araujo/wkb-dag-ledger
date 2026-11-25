@@ -254,7 +254,9 @@ Their share is held for each author's ORCID iD and paid to the key that
 ORCID iD declares, as soon as it declares one (Cartouche or wkbenchless);
 an author without an ORCID iD on the record leaves their share in the
 common pool. Joining is then worth something to every cited researcher.
-(The fee of a cited paper is split between its authors; before, each got
+*Between a cited paper's authors:* half of its share goes to the first and
+last authors (a quarter each), half is split among the authors in between;
+a single author takes it all, two split it evenly. (Before, each author got
 the whole share, which created coins.)
 
 *At least one reviewed citation.* A paper must cite at least one paper

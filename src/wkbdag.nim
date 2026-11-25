@@ -573,6 +573,25 @@ proc readyToCommit*(l: Ledger; reg: Registration): bool =
       accepted.add r.reviewerId
   accepted.len >= minReviewers
 
+proc authorShares*(n, share: int): seq[int] =
+  ## How a cited paper's share is split between its `n` authors: half to
+  ## the first and last authors (a quarter each), half among the authors in
+  ## between. One author takes it all; two split it evenly. What integer
+  ## division leaves over is not in the result (it goes to the common pool).
+  result = newSeq[int](n)
+  if n == 0: return
+  if n == 1:
+    result[0] = share
+  elif n == 2:
+    result[0] = share div 2
+    result[1] = share div 2
+  else:
+    let ends = share div 2
+    result[0] = ends div 2
+    result[^1] = ends div 2
+    let middle = (share - ends) div (n - 2)
+    for i in 1 .. n - 2: result[i] = middle
+
 proc commit*(l: var Ledger; reg: var Registration) =
   ## Accept a paper onto the DAG: burn the fee from the first author, split
   ## it between the cited authors and every reviewer who completed a review
@@ -590,17 +609,20 @@ proc commit*(l: var Ledger; reg: var Registration) =
   let reviewPortion = p.fee - citedPortion
   let edges = l.edgesOf(p)
   if edges.len > 0 and citedPortion > 0:
-    # each cited paper's share is split between its authors; an imported
-    # work's author is paid through their ORCID iD (held until it declares
-    # a key), or into the common pool without one
+    # each cited paper's share is split between its authors (authorShares:
+    # half to first and last, half to the rest); an imported work's author
+    # is paid through their ORCID iD (held until it declares a key), or into
+    # the common pool without one
     let share = citedPortion div edges.len
     for pid in edges:
       let cited = l.papers[pid]
-      let each = share div max(1, cited.authors.len)
-      let rest = share - each * cited.authors.len
-      if rest > 0:
-        l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + rest
+      let shares = authorShares(cited.authors.len, share)
+      var paid = 0
+      for x in shares: paid += x
+      if share - paid > 0:
+        l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + share - paid
       for i, a in cited.authors:
+        let each = shares[i]
         if not cited.imported:
           l.balances[a] = l.balances.getOrDefault(a, 0) + each
           continue
