@@ -6,11 +6,17 @@
 ## The DAG ID lives in a #+DAG_ID: header once committed.
 ##
 ## Ctl verbs:
-##   dag-init <supply> <id1,id2,...>   -- create a ledger with founding members
+##   dag-identity [orcid]             -- create (with an ORCID iD) or show your
+##                                       signing key, and declare it on the ledger
+##   dag-init <supply> <id1,id2,...> [--signed]
+##                                     -- create a ledger with founding members
+##                                        ("me" = your key); --signed requires
+##                                        signed reviews
 ##   dag-import <doi> <title>          -- import a traditional paper by DOI
 ##   dag-submit                       -- submit the current org buffer as a paper
-##   dag-review <paperId> <accept|reject> [reviewerId] -- review a pending paper
-##                                             (reviewer defaults to git user.name)
+##   dag-review <paperId> <accept|reject|sendback|abstain>
+##                                     -- review a pending paper, signed with your
+##                                        key (without one: git user.name, unsigned)
 ##   dag-status                        -- ledger summary
 ##   dag-pending                       -- list pending registrations
 ##   dag-citedby <paperId>             -- who cites this paper
@@ -18,7 +24,8 @@
 ##   dag-sync                          -- request the full ledger from the host
 ##
 ## Review channel: DAG messages travel over the collab session as their own
-## message kinds (dag-paper, dag-review, dag-sync-request, dag-ledger),
+## message kinds (dag-paper, dag-review, dag-declaration, dag-sync-request,
+## dag-ledger),
 ## registered with tox_collab's channel API, which knows nothing about them.
 ## The host relays papers and reviews to the other guests.
 
@@ -26,7 +33,7 @@ import wkbcore
 import wkbdag
 import wkbbib
 import tox_collab           # requires the collab package: the review channel
-import std/[strutils, tables, json, sequtils]
+import std/[os, strutils, tables, json, sequtils, times]
 
 var ledger*: Ledger
 var dagReady* = false
@@ -143,6 +150,47 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
   except KeyError, ValueError:
     app.msg = "dag: malformed dag-ledger message"
 
+# -- this machine's identity ---------------------------------------------------
+var
+  myIdentity: Identity
+  haveIdentity = false
+
+proc loadMyIdentity(): bool =
+  ## Load the shared key (wkbenchless and Cartouche use the same file) once.
+  if not haveIdentity and fileExists(defaultIdentityPath()):
+    try:
+      myIdentity = loadIdentity(defaultIdentityPath())
+      haveIdentity = true
+    except IdentityError:
+      discard
+  haveIdentity
+
+proc declarationJson(d: Declaration): JsonNode =
+  %*{"t": "dag-declaration", "orcid": d.orcid, "key": d.key,
+     "issued": d.issued, "sig": d.sig}
+
+proc declareMine(): string =
+  ## Record this machine's declaration on the ledger and send it to peers.
+  let d = myIdentity.declare(now().format("yyyy-MM-dd"))
+  ledger.recordDeclaration(d)
+  collabBroadcast(declarationJson(d))
+  "declared " & d.orcid & " -> " & d.key[0 ..< 20] & "…"
+
+proc onDagDeclaration(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## A peer's "this ORCID iD controls this key": relay it, record it if valid.
+  relay(j)
+  if not dagReady: return
+  try:
+    ledger.recordDeclaration(Declaration(orcid: j["orcid"].getStr(),
+                                         key: j["key"].getStr(),
+                                         issued: j["issued"].getStr(),
+                                         sig: j["sig"].getStr()))
+    app.msg = "dag: " & j["orcid"].getStr() & " declared a key"
+  except LedgerError as e:
+    app.msg = "dag declaration refused: " & e.msg
+  except KeyError:
+    app.msg = "dag: malformed dag-declaration message"
+
 proc dagStatus(app: App; connected: bool; base: Color): Color =
   ## The collab status circle: yellow while papers wait for review, red when
   ## one was sent back or rejected.
@@ -214,6 +262,7 @@ proc resolveCitations*(l: Ledger; citeKeys: seq[string]): seq[Citation] =
 proc extend*(app: var App) =
   registerCollabHandler("dag-paper", onDagPaper)
   registerCollabHandler("dag-review", onDagReview)
+  registerCollabHandler("dag-declaration", onDagDeclaration)
   registerCollabHandler("dag-sync-request", onDagSyncRequest)
   registerCollabHandler("dag-ledger", onDagLedger)
   onPeerJoined(proc(a: var App; send: CollabSend) =
@@ -221,14 +270,46 @@ proc extend*(app: var App) =
       send(ledgerJson(ledger))
       for reg in ledger.pending: send(paperJson(reg.paper)))
   onCollabStatus(dagStatus)
-  registerCtlVerb("dag-init", "create a ledger: <supply> <id1,id2,...>",
+  registerCtlVerb("dag-identity", "create or show your signing key: [orcid]",
     proc(a: var App; args: seq[string]; body: string): string =
-      if args.len < 2: return "usage: dag-init <supply> <id1,id2,...>"
+      if args.len >= 1:
+        if loadMyIdentity():
+          if myIdentity.orcid != args[0]:
+            return "dag: you already have a key for " & myIdentity.orcid &
+                   " (" & defaultIdentityPath() & "); remove it to start over"
+        else:
+          try:
+            myIdentity = newIdentity(args[0])
+            myIdentity.saveIdentity(defaultIdentityPath())
+            haveIdentity = true
+          except IdentityError as e:
+            return "dag: " & e.msg
+      if not loadMyIdentity():
+        return "dag: no key yet -- dag-identity <your ORCID iD>"
+      result = "dag: " & myIdentity.orcid & "  " & myIdentity.keyId
+      if dagReady and ledger.orcidOf(myIdentity.keyId) != myIdentity.orcid:
+        try:
+          result.add "\n" & declareMine()
+        except LedgerError as e:
+          result.add "\ndeclaration refused: " & e.msg
+      a.msg = result.splitLines()[0])
+
+  registerCtlVerb("dag-init", "create a ledger: <supply> <id1,id2,...|me> [--signed]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if args.len < 2: return "usage: dag-init <supply> <id1,id2,...> [--signed]"
       let supply = try: parseInt(args[0]) except: 1000
-      let ids = args[1].split(",").mapIt(it.strip)
+      var ids = args[1].split(",").mapIt(it.strip)
+      if "me" in ids:
+        if not loadMyIdentity():
+          return "dag: 'me' needs a key -- dag-identity <your ORCID iD> first"
+        ids = ids.mapIt(if it == "me": myIdentity.keyId else: it)
       ledger = newLedger(supply, ids)
+      ledger.requireSignatures = "--signed" in args
       dagReady = true
-      a.msg = "dag: ledger created, supply=" & $supply & ", " & $ids.len & " members"
+      if loadMyIdentity():
+        try: discard declareMine() except LedgerError: discard
+      a.msg = "dag: ledger created, supply=" & $supply & ", " & $ids.len &
+              " members" & (if ledger.requireSignatures: ", signed reviews" else: "")
       a.msg)
 
   registerCtlVerb("dag-import", "import a paper by DOI: <doi> <title>",
@@ -251,7 +332,7 @@ proc extend*(app: var App) =
         return "dag: no citable references found (" & $citeKeys.len &
                " cite keys, 0 resolvable -- dag-import first?)"
       try:
-        let p = makePaper(title, authors, citations)
+        let p = makePaper(title, ledger.resolveAuthors(authors), citations)
         ledger.submit(p)
         collabBroadcast(paperJson(p))       # to the reviewers in the session
         a.msg = "dag: submitted '" & title & "' (" & $citations.len &
@@ -261,11 +342,11 @@ proc extend*(app: var App) =
       except LedgerError as e:
         result = "dag: " & e.msg)
 
-  registerCtlVerb("dag-review", "review: <paperId> <accept|reject|sendback|abstain> [reviewerId]",
+  registerCtlVerb("dag-review", "review: <paperId> <accept|reject|sendback|abstain>",
     proc(a: var App; args: seq[string]; body: string): string =
       if not dagReady: return "dag: no ledger"
       if args.len < 2:
-        return "usage: dag-review <paperId> <accept|reject|sendback|abstain> [reviewerId]"
+        return "usage: dag-review <paperId> <accept|reject|sendback|abstain>"
       var pid = args[0]
       let verdict = case args[1].toLowerAscii()
         of "accept": rvAccept
@@ -273,9 +354,13 @@ proc extend*(app: var App) =
         of "sendback": rvSendBack
         of "abstain": rvAbstain
         else: rvAccept
-      # the reviewer ID is not load-bearing: omitted, it defaults to this
-      # machine's identity (git user.name), so a review is one command
-      var reviewer = if args.len >= 3: args[2] else: gitUserName()
+      if args.len >= 3:
+        return "dag: the reviewer is your key now; no reviewer argument"
+      # signed with this machine's key; without one, the old unsigned path
+      # (git user.name), which a --signed ledger refuses
+      if not loadMyIdentity() and ledger.requireSignatures:
+        return "dag: this ledger needs signed reviews -- dag-identity <your ORCID iD>"
+      var reviewer = if haveIdentity: myIdentity.keyId else: gitUserName()
       if reviewer.len == 0: reviewer = "anonymous"
       # accept a prefix: expand short IDs against pending papers
       if pid.len < 40:
@@ -283,11 +368,15 @@ proc extend*(app: var App) =
           if reg.paper.id.startsWith(pid):
             pid = reg.paper.id; break
       try:
-        ledger.addReview(pid, Review(paperId: pid, reviewerId: reviewer,
-                                     verdict: verdict, comment: ""))
+        let review =
+          if haveIdentity: myIdentity.signReview(pid, verdict)
+          else: Review(paperId: pid, reviewerId: reviewer, verdict: verdict)
+        ledger.addReview(pid, review)
         # broadcast the review to collab peers
         collabBroadcast(%*{"t": "dag-review", "paperId": pid,
-                           "reviewer": reviewer, "verdict": $verdict})
+                           "reviewer": review.reviewerId, "verdict": $verdict,
+                           "comment": review.comment,
+                           "signature": review.signature})
         # check if ready to commit
         for i in 0 ..< ledger.pending.len:
           if ledger.pending[i].paper.id == pid:
@@ -434,7 +523,7 @@ proc extend*(app: var App) =
       a.msg = "dag: no citable references (" & $citeKeys.len &
               " keys, 0 resolvable)"; return
     try:
-      let p = makePaper(title, authors, citations)
+      let p = makePaper(title, ledger.resolveAuthors(authors), citations)
       ledger.submit(p)
       collabBroadcast(paperJson(p))         # to the reviewers in the session
       a.msg = "dag: submitted '" & title & "' -- " &

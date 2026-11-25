@@ -178,6 +178,19 @@ proc keysOf*(l: Ledger; orcid: string): seq[string] =
   for key, d in l.declarations:
     if d.orcid == orcid: result.add key
 
+proc resolveAuthor*(l: Ledger; author: string): string =
+  ## An author entry as written ("Alice Smith (0000-0002-1825-0097)", or a
+  ## bare ORCID iD) resolved to the key declared for that ORCID iD; the
+  ## entry unchanged when it has no ORCID iD or no declared key.
+  let orcid = findOrcid(author)
+  if orcid.len > 0:
+    let keys = l.keysOf(orcid)
+    if keys.len > 0: return keys[0]
+  author
+
+proc resolveAuthors*(l: Ledger; authors: seq[string]): seq[string] =
+  for a in authors: result.add l.resolveAuthor(a)
+
 proc reviewText*(r: Review): string =
   ## The exact bytes a review signs.
   "wkb-dag review\npaper " & r.paperId & "\nreviewer " & r.reviewerId &

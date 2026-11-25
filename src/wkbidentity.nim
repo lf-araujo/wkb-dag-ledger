@@ -71,6 +71,20 @@ proc validOrcid*(s: string): bool =
   let check = (12 - total mod 11) mod 11
   digits[15] == (if check == 10: 'X' else: char(ord('0') + check))
 
+proc findOrcid*(s: string): string =
+  ## The first valid ORCID iD inside `s` (e.g. "Alice Smith (0000-0002-1825-0097)"),
+  ## or "".
+  var i = 0
+  while i + 19 <= s.len:
+    let candidate = s[i ..< i + 19]
+    if validOrcid(candidate): return candidate
+    inc i
+
+proc defaultIdentityPath*(): string =
+  ## One key per person, shared by wkbenchless and Cartouche:
+  ## <data dir>/wkb-dag/identity.json.
+  getDataDir() / "wkb-dag" / "identity.json"
+
 # -- keys, signatures ----------------------------------------------------------
 
 proc newIdentity*(orcid: string): Identity =

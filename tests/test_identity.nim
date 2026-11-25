@@ -63,6 +63,11 @@ block:
   l.recordDeclaration(bob.declare("2026-11-24"))
   check "orcid of key", l.orcidOf(bob.keyId) == bob.orcid
   check "keys of orcid", l.keysOf(bob.orcid) == @[bob.keyId]
+  check "author with ORCID resolves to key",
+    l.resolveAuthor("Bob Builder (0000-0002-1825-0097)") == bob.keyId
+  check "author without ORCID stays a name", l.resolveAuthor("Dana") == "Dana"
+  check "undeclared ORCID stays as written",
+    l.resolveAuthor("0000-0002-1694-233X") == "0000-0002-1694-233X"
 
   var forged = carol.declare("2026-11-24")
   forged.orcid = bob.orcid
