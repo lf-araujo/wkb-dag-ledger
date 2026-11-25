@@ -22,11 +22,12 @@ block:
   let m = CoauthorMessage(kind: mkRequest, orcid: author.orcid, name: "A. Author",
                           id: requestId("ABC123", 2), paperId: "ABC123",
                           title: "Draft", round: 2, due: "2026-12-01",
-                          docx: "PK\x03\x04binary\x00bytes", org: "#+TITLE: Draft\n")
+                          docxRef: "ab".repeat(32), docxKey: "cd".repeat(32),
+                          org: "#+TITLE: Draft\n")
   let text = envelope(author, m)
   let back = openEnvelope(text)
   check "round trip", back.id == "ABC123-r2" and back.round == 2 and back.title == "Draft"
-  check "binary Word copy survives", back.docx == m.docx
+  check "Word copy reference survives", back.docxRef == m.docxRef and back.docxKey == m.docxKey
   check "sender is the verified key", back.sender == author.keyId
   check "seals and opens", openEnvelope(mallory.open(seal(mallory.keyId, text))).id == m.id
 

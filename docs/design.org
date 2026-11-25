@@ -97,7 +97,16 @@ peers. Each archive holds two stores:
 2. *A side store* — not permanent, not part of the DAG:
    - /Blobs by content hash:/ paper files and review documents. DAG
      records point at them; archives keep them while needed and can prune
-     them.
+     them. A file of any size is stored as 8 MB chunks plus a manifest
+     whose hash is the file's address (=src/wkbfiles.nim=); each archive
+     sets the largest file it takes (=--max-blob=, 2 GB by default).
+     Drafts in co-author rounds are stored encrypted, a fresh key per round
+     or reply, the key sent only inside the sealed mail; the paper sent to
+     reviewers is plain (its record is public anyway).
+   - /Data files by reference:/ data stays outside the docx. =dag-attach=
+     stores a file and gives its =wkb:<address>= to cite from the scripts
+     (=--encrypt= for data not to be public); reviewers fetch it only when
+     they reproduce the analysis (=dag-fetch=).
    - /A short-lived encrypted mailbox/ for co-author rounds: drafts and
      comments are unpublished work and must not sit on a permanent public
      ledger, even encrypted (that would also reveal who writes with whom
@@ -306,6 +315,14 @@ Names to settle; the split follows the package boundary.
 - *Edits are always CriticMarkup,* in co-author and peer review alike:
   each reviewer edits a copy and sends it back. No synchronous (live)
   co-editing in the review flow for now.
+- *The Word copy carries no history.* Each round is a fresh otd-export of
+  the current version (the history lives in the org file and git), so the
+  docx does not grow from round to round as a long-lived Google Docs or
+  Word file does (one reached 36 MB after ten rounds); data is referenced,
+  not embedded.
+- *Review history joins the DAG path, later:* once a paper is accepted,
+  the history of the peer-review comments and the authors' responses is
+  appended to it, not the history of the text and figures.
 - *Assignment is by rule* once a paper is submitted; the author does not
   pick reviewers. Routing by field area switches on only when a field's
   pool passes a size threshold; until then candidates come from the whole
@@ -664,7 +681,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [10/18]
+* Tasks: workflow alignment [11/20]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
@@ -678,6 +695,8 @@ results follow from the code and data/. That is §4.
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
 - [X] Anonymous reviews: linkable ring signatures (bLSAG over ristretto255, =src/wkbring.nim=) over the candidates' ring keys; the declaration carries each person's ring key; the link tag is scoped to the draw seed, so one review per candidate per paper and the same tag across revisions, unlinkable across papers; =dag-review= on a =--rule= ledger signs this way. Tests written, not yet run
 - [X] Reviewer rewards: every completed review is paid (any verdict but abstain), not only acceptances
+- [X] Files of any size: chunks plus a manifest on the archives (=src/wkbfiles.nim=), encrypted per round for co-author drafts, mail carrying address and key, =--max-blob= per archive, =dag-attach= / =dag-fetch= for referenced data. Not yet run
+- [ ] Review history on acceptance: append the peer-review comments and the authors' responses (each round) to the accepted paper's record; not the text or figure history
 - [ ] Pay reviews unlinkably: anonymous reviewers' share now goes to a common pool (=pool:reviews=); blind tokens to redeem it are still to do
 - [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
 - [ ] Archive peers: full ledger, derived state, published state root

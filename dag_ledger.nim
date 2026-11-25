@@ -43,6 +43,11 @@
 ##                                        in <data dir>/wkb-dag/inbox/
 ##   review-reply [--signoff]          -- in a request's copy: send it back,
 ##                                        signing off the version asked about
+##   dag-attach <file> [--encrypt]     -- store a data file on the archives (any
+##                                        size); prints its wkb:<address> to cite
+##                                        (and, encrypted, the key to share)
+##   dag-fetch <wkb:address> <dest> [key]
+##                                     -- fetch a stored file
 ##
 ## Archives: every record this editor makes (genesis, declarations,
 ## imports, sign-offs, submissions, reviews, extensions) is also posted to
@@ -57,7 +62,7 @@
 import wkbcore
 import wkbdag
 import wkbbib
-import wkbrecords, wkbarchiveclient, wkbmail
+import wkbrecords, wkbarchiveclient, wkbmail, wkbfiles
 import tox_collab           # requires the collab package: the review channel
 import std/[os, strutils, tables, json, sequtils, times]
 
@@ -398,18 +403,10 @@ proc attachReviewCopy(a: App; p: var Paper): string =
   if archives.len == 0: return ""
   let (docx, err) = a.freshReviewCopy()
   if err.len > 0: return err
-  let data = readFile(docx)
-  var stored = 0
-  var errors: seq[string]
-  for url in archives:
-    try:
-      discard putBlob(url, data)
-      inc stored
-    except ArchiveError as e:
-      errors.add e.msg
-  if stored == 0:
-    return "could not upload the Word copy: " & errors.join("; ")
-  p.blob = blake2b256(data)
+  try:
+    p.blob = storeFile(archives, docx).address   # plain: candidates fetch it
+  except FileError, IOError, OSError:
+    return "could not store the Word copy: " & getCurrentExceptionMsg()
 
 proc submitBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
   ## Submit the current buffer; the error names any missing sign-offs.
@@ -839,10 +836,18 @@ proc extend*(app: var App) =
         if arg.startsWith("--due="): due = arg[6 .. ^1]
       var rounds = loadRounds()
       let round = 1 + rounds.countIt(it.file == a.filePath)
+      # the Word copy goes to the archives once, encrypted with this round's
+      # key; each sealed request carries the address and the key
+      let fileKey = newFileKey()
+      let stored =
+        try: storeFile(archives, docx, fileKey)
+        except FileError, IOError, OSError:
+          return "dag: could not store the Word copy: " & getCurrentExceptionMsg()
       let m = CoauthorMessage(kind: mkRequest, orcid: myIdentity.orcid,
                               name: gitUserName(), id: requestId(p.id, round),
                               paperId: p.id, title: p.title, round: round, due: due,
-                              docx: readFile(docx), org: a.ed.fullText())
+                              docxRef: stored.address, docxKey: fileKey,
+                              org: a.ed.fullText())
       var sent, failed: seq[string]
       for k in keyed:
         try:
@@ -892,8 +897,9 @@ proc extend*(app: var App) =
             let tag = if m.orcid.len > 0: m.orcid else: m.sender[8 ..< 16]
             let base = r.file.parentDir / r.file.splitFile.name & ".r" & $r.round & "." & tag
             var saved: seq[string]
-            if m.docx.len > 0:
-              writeFile(base & ".docx", m.docx); saved.add base.extractFilename & ".docx"
+            if m.docxRef.len > 0:
+              fetchFile(archives, m.docxRef, base & ".docx", m.docxKey)
+              saved.add base.extractFilename & ".docx"
             if m.org.len > 0:
               writeFile(base & ".org", m.org); saved.add base.extractFilename & ".org"
             deleteMessages(myIdentity, item.refs)
@@ -905,12 +911,13 @@ proc extend*(app: var App) =
             let base = mailInbox() / m.id
             writeFile(base & ".org", "#+REVIEW_REQUEST: " & m.id & " " & m.sender &
                                      "\n" & m.org)
-            if m.docx.len > 0: writeFile(base & ".docx", m.docx)
+            if m.docxRef.len > 0:
+              fetchFile(archives, m.docxRef, base & ".docx", m.docxKey)
             deleteMessages(myIdentity, item.refs)
             lines.add "review request from " & who & ": '" & m.title & "', round " &
                       $m.round & (if m.due.len > 0: ", due " & m.due else: "") &
                       " -> " & base & ".org"
-        except IOError, OSError:
+        except IOError, OSError, FileError:
           lines.add "could not save a message from " & who & ": " & getCurrentExceptionMsg()
       lines.add problems
       if lines.len == 0: return "dag: no mail"
@@ -950,6 +957,41 @@ proc extend*(app: var App) =
         return "dag: reply not sent: " & e.msg
       a.msg = "dag: reply sent" & (if signoff: ", signed off " & paperId[0 ..< 8] else: "") & note
       a.msg)
+
+  registerCtlVerb("dag-attach", "store a data file on the archives: <file> [--encrypt]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      let archives = loadArchives()
+      if archives.len == 0: return "dag: no archives (dag-archives add <url>)"
+      let files = args.filterIt(not it.startsWith("--"))
+      if files.len < 1: return "usage: dag-attach <file> [--encrypt]"
+      let path = expandTilde(files[0])
+      if not fileExists(path): return "dag: no such file: " & path
+      let key = if "--encrypt" in args: newFileKey() else: ""
+      try:
+        let f = storeFile(archives, path, key)
+        a.msg = "dag: stored " & path.extractFilename & " (" & $(f.size div 1024) &
+                " KB) as " & filePrefix & f.address
+        result = filePrefix & f.address &
+                 (if key.len > 0: "\nkey " & key & "  (share it only with who may read the file)"
+                  else: "") &
+                 "\non " & f.archives.join(", ")
+      except FileError, IOError, OSError:
+        result = "dag: " & getCurrentExceptionMsg())
+
+  registerCtlVerb("dag-fetch", "fetch a stored file: <wkb:address> <dest> [key]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      let archives = loadArchives()
+      if archives.len == 0: return "dag: no archives (dag-archives add <url>)"
+      if args.len < 2: return "usage: dag-fetch <wkb:address> <dest> [key]"
+      let address = parseCitation(args[0])
+      if address.len == 0: return "dag: not a file address: " & args[0]
+      let dest = expandTilde(args[1])
+      try:
+        fetchFile(archives, address, dest, if args.len >= 3: args[2] else: "")
+        a.msg = "dag: fetched " & dest
+        a.msg
+      except FileError, IOError, OSError:
+        "dag: " & getCurrentExceptionMsg())
 
   registerCtlVerb("dag-pull", "replace the ledger with an archive's (replayed here)",
     proc(a: var App; args: seq[string]; body: string): string =

@@ -8,10 +8,15 @@
 ## say who sealed it, so every message is also signed by its sender, and a
 ## message whose signature does not verify is dropped.
 ##
+## The Word copy does not travel in the message: it is stored on the
+## archives as an encrypted file (`wkbfiles`, a fresh key per round or
+## reply), and the message carries its address and key. A round's copy is
+## stored once for all co-authors, and its size is not limited by the mail.
+##
 ## A request's id is "<paper id>-r<round>": the paper id of the version
 ## sent, which is what a co-author signs off.
 
-import std/[base64, json, strutils]
+import std/[json, strutils]
 import wkbidentity, wkbarchiveclient
 
 type
@@ -30,7 +35,8 @@ type
     round*: int
     due*: string           ## ISO date, optional
     signoff*: bool         ## reply: the co-author signs off this version
-    docx*: string          ## Word copy (bytes), may be empty
+    docxRef*: string       ## Word copy: its address on the archives, or ""
+    docxKey*: string       ## ... and the key it is encrypted with
     org*: string           ## org text, may be empty
 
   MailRef* = tuple[archive, msgId: string]
@@ -41,7 +47,8 @@ proc requestId*(paperId: string; round: int): string =
 proc bodyJson(m: CoauthorMessage): JsonNode =
   %*{"kind": $m.kind, "orcid": m.orcid, "name": m.name, "id": m.id,
      "paperId": m.paperId, "title": m.title, "round": m.round, "due": m.due,
-     "signoff": m.signoff, "docx": encode(m.docx), "org": m.org}
+     "signoff": m.signoff, "docxRef": m.docxRef, "docxKey": m.docxKey,
+     "org": m.org}
 
 proc envelope*(id: Identity; m: CoauthorMessage): string =
   ## The signed message, as text (to be sealed to the recipient).
@@ -62,7 +69,8 @@ proc openEnvelope*(text: string): CoauthorMessage =
       sender: sender, orcid: b{"orcid"}.getStr, name: b{"name"}.getStr,
       id: b["id"].getStr, paperId: b["paperId"].getStr, title: b{"title"}.getStr,
       round: b{"round"}.getInt, due: b{"due"}.getStr, signoff: b{"signoff"}.getBool,
-      docx: decode(b{"docx"}.getStr), org: b{"org"}.getStr)
+      docxRef: b{"docxRef"}.getStr, docxKey: b{"docxKey"}.getStr,
+      org: b{"org"}.getStr)
   except JsonParsingError, KeyError, ValueError:
     raise newException(IdentityError, "malformed message: " & getCurrentExceptionMsg())
   if result.id.len == 0 or not result.id.allCharsInSet(HexDigits + {'-', 'r'}):

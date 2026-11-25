@@ -13,7 +13,8 @@ committed after three reviewers accept it. Citations come from the paper's
 peers. Verbs: =dag-identity=, =dag-init=, =dag-import=, =dag-signoff=,
 =dag-submit=, =dag-review=, =dag-candidates=, =dag-extend=, =dag-status=,
 =dag-pending=, =dag-citedby=, =dag-bib=, =dag-sync=, =dag-archives=,
-=dag-pull=.
+=dag-pull=, =request-review=, =dag-mail=, =review-reply=, =dag-attach=,
+=dag-fetch=.
 
 The paper describing it, and the task list, is in =docs/dag-paper-outline.org=.
 The design (manuscript-to-publication workflow, Sybil-resistant reviewing,
@@ -26,7 +27,7 @@ co-author rounds. It speaks plain HTTP on localhost; put a TLS proxy in
 front of it.
 #+begin_src sh
 nimble install                  # or: nim c -d:release -d:ssl src/wkbarchive.nim
-wkbarchive --dir=/srv/wkb-archive --port=8470
+wkbarchive --dir=/srv/wkb-archive --port=8470 --max-blob=2GB
 # a second archive that mirrors the first and reports divergence
 # (following an https:// archive needs the -d:ssl build):
 wkbarchive --dir=/srv/wkb-mirror --port=8471 --follow=https://archive.example.org

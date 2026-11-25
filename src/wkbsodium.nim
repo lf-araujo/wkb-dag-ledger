@@ -3,7 +3,8 @@
 ## Loaded at run time (`dynlib`), so building needs no headers: Linux and the
 ## BSDs use the system libsodium, macOS and Windows ship the library next to
 ## the program. Only what is used is bound: Ed25519 signatures, sealed boxes,
-## BLAKE2b, and the ristretto255 group for the ring signatures (`wkbring`).
+## BLAKE2b, the ristretto255 group for the ring signatures (`wkbring`), and
+## XChaCha20-Poly1305 for encrypted files (`wkbfiles`).
 
 when defined(windows):
   const sodiumLib = "libsodium(|-26|-23).dll"
@@ -22,6 +23,9 @@ const
   ristrettoBytes* = 32          ## a ristretto255 point (encoded)
   scalarBytes* = 32             ## a ristretto255 scalar
   ristrettoHashBytes* = 64      ## input to from_hash / scalar_reduce
+  aeadKeyBytes* = 32            ## XChaCha20-Poly1305 key
+  aeadNonceBytes* = 24
+  aeadTagBytes* = 16
 
 {.push dynlib: sodiumLib, cdecl.}
 proc sodium_init*(): cint {.importc.}
@@ -46,6 +50,13 @@ proc crypto_core_ristretto255_scalar_mul*(z, x, y: ptr byte) {.importc.}
 proc crypto_core_ristretto255_scalar_sub*(z, x, y: ptr byte) {.importc.}
 proc crypto_scalarmult_ristretto255*(q, n, p: ptr byte): cint {.importc.}
 proc crypto_scalarmult_ristretto255_base*(q, n: ptr byte): cint {.importc.}
+proc randombytes_buf*(buf: pointer; size: csize_t) {.importc.}
+proc crypto_aead_xchacha20poly1305_ietf_encrypt*(c: ptr byte; clen: ptr culonglong;
+    m: ptr byte; mlen: culonglong; ad: ptr byte; adlen: culonglong;
+    nsec: ptr byte; npub, k: ptr byte): cint {.importc.}
+proc crypto_aead_xchacha20poly1305_ietf_decrypt*(m: ptr byte; mlen: ptr culonglong;
+    nsec: ptr byte; c: ptr byte; clen: culonglong; ad: ptr byte; adlen: culonglong;
+    npub, k: ptr byte): cint {.importc.}
 {.pop.}
 
 var initialised = false

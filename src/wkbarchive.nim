@@ -7,9 +7,11 @@
 ##    (`wkbrecords.applyRecord`), so the archive is also a validator. The
 ##    state root is a hash chain over the log: two archives agree exactly
 ##    when their roots at the same height are equal.
-## 2. *Blobs by content hash* (`blobs/`): paper files and review documents
-##    that records point to. Anyone may store one; it is kept under its
-##    BLAKE2b-256 hash, so it cannot be swapped.
+## 2. *Blobs by content hash* (`blobs/`): file chunks and file manifests
+##    (`wkbfiles`: a file of any size is chunks plus a manifest). Anyone may
+##    store one; it is kept under its BLAKE2b-256 hash, so it cannot be
+##    swapped. One request carries one chunk; a manifest declaring a file
+##    larger than `--max-blob` is refused.
 ## 3. *A short-lived mailbox* (`mailbox/`): sealed messages for a key
 ##    (co-author rounds). The archive cannot read them; they expire after
 ##    `--ttl-days`, and the recipient can delete them with a signature.
@@ -22,7 +24,7 @@
 ## are signed, so the proxy protects privacy (who asks what), not integrity.
 ##
 ##   wkbarchive [--dir=DIR] [--port=8470] [--bind=127.0.0.1]
-##              [--follow=URL] [--ttl-days=30]
+##              [--follow=URL] [--ttl-days=30] [--max-blob=2GB]
 ##
 ## API (JSON unless noted):
 ##   GET    /state                       height, root, papers, pending
@@ -31,6 +33,7 @@
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   PUT    /blobs/HASH                  store bytes whose BLAKE2b-256 is HASH
 ##   GET    /blobs/HASH                  the bytes (application/octet-stream)
+##   HEAD   /blobs/HASH                  200 if held, 404 if not
 ##   POST   /mailbox/KEYID               leave a sealed message; returns its id
 ##   GET    /mailbox/KEYID               ids of waiting messages
 ##   GET    /mailbox/KEYID/ID            one message (bytes)
@@ -40,11 +43,12 @@
 
 import std/[asynchttpserver, asyncdispatch, httpclient, json, os, parseopt,
             strutils, times, uri, tables]
-import wkbdag, wkbrecords
+import wkbdag, wkbrecords, wkbfiles
 
 const
   defaultPort = 8470
-  maxBodyBytes = 32 * 1024 * 1024
+  maxBodyBytes = chunkSize + 1024 * 1024   ## one chunk (and its nonce) per request
+  defaultMaxBlob = 2 * 1024 * 1024 * 1024
   recordsPerPage = 1000
   followSeconds = 30
 
@@ -57,6 +61,7 @@ type
     ttl: Duration
     lastPrune: Time
     follow: string              ## URL of an archive we mirror, or ""
+    maxBlob: int                ## largest file a manifest may declare
 
 proc note(msg: string) =
   echo now().format("yyyy-MM-dd HH:mm:ss"), "  ", msg
@@ -190,9 +195,16 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
       if parts.len != 2 or not safeName(parts[1]):
         await req.errorReply(Http400, "blobs/<hash>"); return
       let path = a.blobDir / parts[1]
-      if req.reqMethod == HttpPut:
+      if req.reqMethod == HttpHead:
+        await req.respond(if fileExists(path): Http200 else: Http404, "")
+      elif req.reqMethod == HttpPut:
         if blake2b256(req.body) != parts[1]:
           await req.errorReply(Http422, "content does not match its hash"); return
+        if req.body.startsWith("{\"t\":\"wkb-file\""):
+          let declared = try: parseJson(req.body){"size"}.getInt except CatchableError: 0
+          if declared > a.maxBlob:
+            await req.errorReply(Http413, "file larger than this archive takes (" &
+                                 $(a.maxBlob div (1024 * 1024)) & " MB)"); return
         if not fileExists(path): writeFile(path, req.body)
         await req.jsonReply(Http200, %*{"hash": parts[1]})
       elif req.reqMethod == HttpGet:
@@ -201,7 +213,7 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         await req.respond(Http200, readFile(path),
           newHttpHeaders({"Content-Type": "application/octet-stream"}))
       else:
-        await req.errorReply(Http405, "GET or PUT")
+        await req.errorReply(Http405, "GET, HEAD or PUT")
     of "mailbox":
       if parts.len < 2 or not parts[1].isKeyId:
         await req.errorReply(Http400, "mailbox/<key id>"); return
@@ -271,7 +283,8 @@ proc followLoop(a: Archive) {.async.} =
 # -- main ----------------------------------------------------------------------
 
 proc main() =
-  let a = Archive(dir: getDataDir() / "wkb-archive", ttl: initDuration(days = 30))
+  let a = Archive(dir: getDataDir() / "wkb-archive", ttl: initDuration(days = 30),
+                  maxBlob: defaultMaxBlob)
   var port = defaultPort
   var address = "127.0.0.1"
   for kind, key, val in getopt():
@@ -281,9 +294,17 @@ proc main() =
     of "bind": address = val
     of "follow": a.follow = val.strip(leading = false, chars = {'/'})
     of "ttl-days": a.ttl = initDuration(days = parseInt(val))
+    of "max-blob":
+      let v = val.toUpperAscii.strip(chars = {'B'})
+      let mult = case (if v.len > 0: v[^1] else: ' ')
+        of 'K': 1024
+        of 'M': 1024 * 1024
+        of 'G': 1024 * 1024 * 1024
+        else: 1
+      a.maxBlob = parseInt(if mult > 1: v[0 ..< ^1] else: v) * mult
     of "help", "h":
       echo "wkbarchive [--dir=DIR] [--port=8470] [--bind=127.0.0.1] " &
-           "[--follow=URL] [--ttl-days=30]"
+           "[--follow=URL] [--ttl-days=30] [--max-blob=2GB]"
       quit 0
     else:
       quit "unknown option: " & key

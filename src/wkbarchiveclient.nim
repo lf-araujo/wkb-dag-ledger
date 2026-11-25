@@ -20,7 +20,9 @@ type
     height*: int
     root*: string
 
-const timeoutMs = 5000
+const
+  timeoutMs = 5000              ## records, state, mail
+  blobTimeoutMs = 120_000       ## one file chunk (up to 8 MB) up or down
 
 proc defaultArchivesPath*(): string =
   getDataDir() / "wkb-dag" / "archives.txt"
@@ -41,10 +43,10 @@ proc fail(msg: string; refused = false) {.noreturn.} =
   raise e
 
 proc call(url: string; httpMethod: HttpMethod; body = "";
-          headers: seq[(string, string)] = @[]): string =
+          headers: seq[(string, string)] = @[]; timeout = timeoutMs): string =
   ## One request; the body of a 2xx answer, else ArchiveError (with the
   ## archive's own error message when it sent one).
-  let client = newHttpClient(timeout = timeoutMs)
+  let client = newHttpClient(timeout = timeout)
   try:
     for (k, v) in headers: client.headers[k] = v
     let resp = client.request(url, httpMethod = httpMethod, body = body)
@@ -110,15 +112,26 @@ proc candidacies*(archive, key: string): JsonNode =
 
 # -- blobs ---------------------------------------------------------------------
 
+# One blob is one request, so keep it small: files go through `wkbfiles`,
+# which stores them as chunks plus a manifest.
+
 proc putBlob*(archive, data: string): string =
   ## Store `data`; returns its hash (the address).
   result = blake2b256(data)
-  discard call(archive & "/blobs/" & result, HttpPut, data)
+  discard call(archive & "/blobs/" & result, HttpPut, data, timeout = blobTimeoutMs)
 
 proc getBlob*(archive, hash: string): string =
   ## Fetch a blob, checking it is what the hash says.
-  result = call(archive & "/blobs/" & hash, HttpGet)
+  result = call(archive & "/blobs/" & hash, HttpGet, timeout = blobTimeoutMs)
   if blake2b256(result) != hash: fail(archive & ": blob does not match its hash")
+
+proc hasBlob*(archive, hash: string): bool =
+  ## True if the archive already holds this blob (so it need not be sent).
+  try:
+    discard call(archive & "/blobs/" & hash, HttpHead)
+    true
+  except ArchiveError as e:
+    if "404" in e.msg or "no such blob" in e.msg: false else: raise e
 
 # -- mailbox -------------------------------------------------------------------
 
