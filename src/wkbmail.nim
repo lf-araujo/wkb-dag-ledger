@@ -1,0 +1,124 @@
+## wkbmail.nim -- co-author review rounds through the archives' mailbox.
+##
+## Co-author review is identified and private: the author sends each
+## co-author a copy (the Word file from otd-export, and the org text), the
+## co-author edits it in CriticMarkup and sends it back, signing off or not.
+## Messages travel through the archive peers' mailbox, sealed to the
+## recipient's key so the archive cannot read them. A sealed box does not
+## say who sealed it, so every message is also signed by its sender, and a
+## message whose signature does not verify is dropped.
+##
+## A request's id is "<paper id>-r<round>": the paper id of the version
+## sent, which is what a co-author signs off.
+
+import std/[base64, json, strutils]
+import wkbidentity, wkbarchiveclient
+
+type
+  MailKind* = enum
+    mkRequest = "coauthor-review"   ## author -> co-author
+    mkReply = "coauthor-reply"      ## co-author -> author
+
+  CoauthorMessage* = object
+    kind*: MailKind
+    sender*: string        ## key id of the sender (verified)
+    orcid*: string         ## sender's ORCID iD, as they state it
+    name*: string          ## sender's name, as they state it
+    id*: string            ## request id: "<paper id>-r<round>"
+    paperId*: string       ## the version sent (a sign-off names it)
+    title*: string
+    round*: int
+    due*: string           ## ISO date, optional
+    signoff*: bool         ## reply: the co-author signs off this version
+    docx*: string          ## Word copy (bytes), may be empty
+    org*: string           ## org text, may be empty
+
+  MailRef* = tuple[archive, msgId: string]
+
+proc requestId*(paperId: string; round: int): string =
+  paperId & "-r" & $round
+
+proc bodyJson(m: CoauthorMessage): JsonNode =
+  %*{"kind": $m.kind, "orcid": m.orcid, "name": m.name, "id": m.id,
+     "paperId": m.paperId, "title": m.title, "round": m.round, "due": m.due,
+     "signoff": m.signoff, "docx": encode(m.docx), "org": m.org}
+
+proc envelope*(id: Identity; m: CoauthorMessage): string =
+  ## The signed message, as text (to be sealed to the recipient).
+  let body = $bodyJson(m)
+  $(%*{"from": id.keyId, "body": body, "sig": id.sign(body)})
+
+proc openEnvelope*(text: string): CoauthorMessage =
+  ## Parse and check a message; raises IdentityError if it is malformed or
+  ## its signature does not verify.
+  try:
+    let env = parseJson(text)
+    let sender = env["from"].getStr
+    let body = env["body"].getStr
+    if not verify(sender, body, env["sig"].getStr):
+      raise newException(IdentityError, "message signature does not verify")
+    let b = parseJson(body)
+    result = CoauthorMessage(kind: parseEnum[MailKind](b["kind"].getStr),
+      sender: sender, orcid: b{"orcid"}.getStr, name: b{"name"}.getStr,
+      id: b["id"].getStr, paperId: b["paperId"].getStr, title: b{"title"}.getStr,
+      round: b{"round"}.getInt, due: b{"due"}.getStr, signoff: b{"signoff"}.getBool,
+      docx: decode(b{"docx"}.getStr), org: b{"org"}.getStr)
+  except JsonParsingError, KeyError, ValueError:
+    raise newException(IdentityError, "malformed message: " & getCurrentExceptionMsg())
+  if result.id.len == 0 or not result.id.allCharsInSet(HexDigits + {'-', 'r'}):
+    raise newException(IdentityError, "bad request id")
+
+proc sendMessage*(archives: seq[string]; id: Identity; recipient: string;
+                  m: CoauthorMessage): seq[string] =
+  ## Leave the message for `recipient` on every archive; returns the
+  ## archives that took it (raises ArchiveError if none did).
+  let text = envelope(id, m)
+  var errors: seq[string]
+  for url in archives:
+    try:
+      discard sendMail(url, recipient, text)
+      result.add url
+    except ArchiveError as e:
+      errors.add e.msg
+  if result.len == 0:
+    raise newException(ArchiveError, "no archive took the message: " & errors.join("; "))
+
+type
+  Collected* = object
+    message*: CoauthorMessage
+    refs*: seq[MailRef]    ## every copy of it (one per archive), to delete
+
+proc collectMessages*(archives: seq[string]; id: Identity):
+    tuple[items: seq[Collected]; junk: seq[MailRef]; problems: seq[string]] =
+  ## Every message waiting for us, verified, without repeats (the same
+  ## message left on several archives is one item with several refs).
+  ## Delete an item's refs once it is safely stored; `junk` holds entries
+  ## that did not open or verify.
+  for url in archives:
+    var ids: seq[string]
+    try:
+      ids = listMail(url, id)
+    except ArchiveError as e:
+      result.problems.add e.msg
+      continue
+    for msgId in ids:
+      try:
+        let m = openEnvelope(readMail(url, id, msgId))
+        var seen = false
+        for it in result.items.mitems:
+          if it.message.kind == m.kind and it.message.id == m.id and
+             it.message.sender == m.sender:
+            it.refs.add (url, msgId)
+            seen = true
+        if not seen: result.items.add Collected(message: m, refs: @[(url, msgId)])
+      except IdentityError as e:
+        result.junk.add (url, msgId)
+        result.problems.add url & ": dropped a message (" & e.msg & ")"
+      except ArchiveError as e:
+        result.problems.add e.msg
+
+proc deleteMessages*(id: Identity; refs: openArray[MailRef]) =
+  ## Remove read messages from the archives (best effort).
+  for (url, msgId) in refs:
+    try: deleteMail(url, id, msgId)
+    except ArchiveError: discard

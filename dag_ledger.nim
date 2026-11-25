@@ -35,6 +35,14 @@
 ##   dag-archives [add|remove <url>]   -- the archive peers records are posted to
 ##   dag-pull                          -- replace the ledger with an archive's,
 ##                                        replayed and checked here
+##   request-review [--due=YYYY-MM-DD] -- send this version (Word copy and org
+##                                        text) to the co-authors, a new round
+##                                        each time
+##   dag-mail                          -- collect co-author mail: replies are
+##                                        saved next to the manuscript, requests
+##                                        in <data dir>/wkb-dag/inbox/
+##   review-reply [--signoff]          -- in a request's copy: send it back,
+##                                        signing off the version asked about
 ##
 ## Archives: every record this editor makes (genesis, declarations,
 ## imports, sign-offs, submissions, reviews, extensions) is also posted to
@@ -49,7 +57,7 @@
 import wkbcore
 import wkbdag
 import wkbbib
-import wkbrecords, wkbarchiveclient
+import wkbrecords, wkbarchiveclient, wkbmail
 import tox_collab           # requires the collab package: the review channel
 import std/[os, strutils, tables, json, sequtils, times]
 
@@ -373,17 +381,23 @@ proc reviewCopy(a: App): string =
   if path.len > 0: return expandTilde(path)
   if a.filePath.len > 0: return a.filePath.changeFileExt("docx")
 
+proc freshReviewCopy(a: App): tuple[path, err: string] =
+  ## The Word copy, if it exists and is not older than the saved manuscript.
+  let docx = a.reviewCopy()
+  if docx.len == 0 or not fileExists(docx):
+    return ("", "no Word copy -- otd-export first")
+  if a.filePath.len > 0 and fileExists(a.filePath) and
+     getLastModificationTime(docx) < getLastModificationTime(a.filePath):
+    return ("", "the Word copy is older than the manuscript -- save and otd-export first")
+  (docx, "")
+
 proc attachReviewCopy(a: App; p: var Paper): string =
   ## With archives configured, upload the Word copy and point the paper at
   ## it; "" on success, else why not. Without archives there is nothing to do.
   let archives = loadArchives()
   if archives.len == 0: return ""
-  let docx = a.reviewCopy()
-  if docx.len == 0 or not fileExists(docx):
-    return "no Word copy for the reviewers -- otd-export first"
-  if a.filePath.len > 0 and fileExists(a.filePath) and
-     getLastModificationTime(docx) < getLastModificationTime(a.filePath):
-    return "the Word copy is older than the manuscript -- save and otd-export first"
+  let (docx, err) = a.freshReviewCopy()
+  if err.len > 0: return err
   let data = readFile(docx)
   var stored = 0
   var errors: seq[string]
@@ -410,6 +424,37 @@ proc submitBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
     result.note = publish(paperRecord(p))   # to the reviewers and the archives
   except LedgerError as e:
     result.err = e.msg
+
+# -- co-author rounds ----------------------------------------------------------
+# Each request-review is a round: which file, which version, sent to whom.
+# Kept in <data dir>/wkb-dag/rounds.json so replies find their manuscript.
+
+type Round = object
+  file, id, paperId: string
+  round: int
+  sentTo: seq[string]
+
+proc roundsPath(): string = getDataDir() / "wkb-dag" / "rounds.json"
+
+proc loadRounds(): seq[Round] =
+  if fileExists(roundsPath()):
+    try:
+      for r in parseFile(roundsPath()):
+        result.add Round(file: r["file"].getStr, id: r["id"].getStr,
+                         paperId: r["paperId"].getStr, round: r["round"].getInt,
+                         sentTo: r["sentTo"].getElems.mapIt(it.getStr))
+    except CatchableError:
+      discard
+
+proc saveRounds(rounds: seq[Round]) =
+  createDir(roundsPath().parentDir)
+  var j = newJArray()
+  for r in rounds:
+    j.add %*{"file": r.file, "id": r.id, "paperId": r.paperId, "round": r.round,
+             "sentTo": r.sentTo}
+  writeFile(roundsPath(), $j)
+
+proc mailInbox(): string = getDataDir() / "wkb-dag" / "inbox"
 
 # -- ctl verbs ------------------------------------------------------------------
 proc extend*(app: var App) =
@@ -767,6 +812,144 @@ proc extend*(app: var App) =
         except ArchiveError as e:
           lines.add url & "  unreachable: " & e.msg
       lines.join("\n"))
+
+  registerCtlVerb("request-review",
+    "send this version to the co-authors: [--due=YYYY-MM-DD]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger (dag-pull or dag-init first)"
+      if not loadMyIdentity():
+        return "dag: requests are signed -- dag-identity <your ORCID iD> first"
+      let archives = loadArchives()
+      if archives.len == 0: return "dag: no archives (dag-archives add <url>)"
+      if a.filePath.len == 0: return "dag: save the manuscript first"
+      let (p, err) = a.bufferPaper()
+      if err.len > 0: return "dag: " & err
+      if myIdentity.keyId notin p.authors:
+        return "dag: you are not among the authors (#+AUTHOR: needs your ORCID iD)"
+      let coauthors = p.authors.filterIt(it != myIdentity.keyId)
+      let keyed = coauthors.filterIt(it.isKeyId)
+      let keyless = coauthors.filterIt(not it.isKeyId)
+      if keyed.len == 0:
+        return "dag: no co-author with a declared key (#+AUTHOR: Name (ORCID iD), " &
+               "and each runs dag-identity or Cartouche once)"
+      let (docx, docxErr) = a.freshReviewCopy()
+      if docxErr.len > 0: return "dag: " & docxErr
+      var due = ""
+      for arg in args:
+        if arg.startsWith("--due="): due = arg[6 .. ^1]
+      var rounds = loadRounds()
+      let round = 1 + rounds.countIt(it.file == a.filePath)
+      let m = CoauthorMessage(kind: mkRequest, orcid: myIdentity.orcid,
+                              name: gitUserName(), id: requestId(p.id, round),
+                              paperId: p.id, title: p.title, round: round, due: due,
+                              docx: readFile(docx), org: a.ed.fullText())
+      var sent, failed: seq[string]
+      for k in keyed:
+        try:
+          discard sendMessage(archives, myIdentity, k, m)
+          sent.add k
+        except ArchiveError as e:
+          failed.add (let o = ledger.orcidOf(k); if o.len > 0: o else: k) & " (" & e.msg & ")"
+      if sent.len > 0:
+        rounds.add Round(file: a.filePath, id: m.id, paperId: p.id, round: round,
+                         sentTo: sent)
+        saveRounds(rounds)
+      a.msg = "dag: round " & $round & " sent to " & $sent.len & " co-author(s)" &
+              (if failed.len > 0: "; not sent: " & failed.join(", ") else: "") &
+              (if keyless.len > 0: "; no key (send another way): " & keyless.join(", ")
+               else: "")
+      a.msg)
+
+  registerCtlVerb("dag-mail", "collect co-author requests and replies",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not loadMyIdentity(): return "dag: no key -- dag-identity <your ORCID iD>"
+      let archives = loadArchives()
+      if archives.len == 0: return "dag: no archives (dag-archives add <url>)"
+      let (items, junk, problems) = collectMessages(archives, myIdentity)
+      let rounds = loadRounds()
+      var lines: seq[string]
+      deleteMessages(myIdentity, junk)
+      for item in items:
+        let m = item.message
+        let who = (if m.name.len > 0: m.name & " " else: "") &
+                  (if m.orcid.len > 0: "(" & m.orcid & ")" else: m.sender[0 ..< 20])
+        try:
+          case m.kind
+          of mkReply:
+            var found = -1
+            for i, r in rounds:
+              if r.id == m.id: found = i
+            if found < 0:
+              # left on the archives: another of our machines may know it
+              lines.add "reply from " & who & " to a request not sent from here " &
+                        m.id[0 ..< 8] & " (left in the mailbox)"
+              continue
+            let r = rounds[found]
+            if m.sender notin r.sentTo:
+              deleteMessages(myIdentity, item.refs)
+              lines.add "dropped a reply from " & who & ": not sent to them"
+              continue
+            let tag = if m.orcid.len > 0: m.orcid else: m.sender[8 ..< 16]
+            let base = r.file.parentDir / r.file.splitFile.name & ".r" & $r.round & "." & tag
+            var saved: seq[string]
+            if m.docx.len > 0:
+              writeFile(base & ".docx", m.docx); saved.add base.extractFilename & ".docx"
+            if m.org.len > 0:
+              writeFile(base & ".org", m.org); saved.add base.extractFilename & ".org"
+            deleteMessages(myIdentity, item.refs)
+            lines.add "round " & $r.round & " reply from " & who &
+                      (if m.signoff: ", SIGNED OFF" else: ", comments") &
+                      (if saved.len > 0: " -> " & saved.join(", ") else: "")
+          of mkRequest:
+            createDir(mailInbox())
+            let base = mailInbox() / m.id
+            writeFile(base & ".org", "#+REVIEW_REQUEST: " & m.id & " " & m.sender &
+                                     "\n" & m.org)
+            if m.docx.len > 0: writeFile(base & ".docx", m.docx)
+            deleteMessages(myIdentity, item.refs)
+            lines.add "review request from " & who & ": '" & m.title & "', round " &
+                      $m.round & (if m.due.len > 0: ", due " & m.due else: "") &
+                      " -> " & base & ".org"
+        except IOError, OSError:
+          lines.add "could not save a message from " & who & ": " & getCurrentExceptionMsg()
+      lines.add problems
+      if lines.len == 0: return "dag: no mail"
+      a.msg = "dag: " & $items.len & " message(s)"
+      lines.join("\n"))
+
+  registerCtlVerb("review-reply", "send this request copy back: [--signoff]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not loadMyIdentity(): return "dag: no key -- dag-identity <your ORCID iD>"
+      let archives = loadArchives()
+      if archives.len == 0: return "dag: no archives (dag-archives add <url>)"
+      let text = a.ed.fullText()
+      let header = text.orgHeader("REVIEW_REQUEST").splitWhitespace()
+      if header.len < 2:
+        return "dag: not a review request copy (no #+REVIEW_REQUEST: line; dag-mail saves them)"
+      let (id, replyTo) = (header[0], header[1])
+      let cut = id.rfind("-r")
+      if cut <= 0: return "dag: bad request id " & id
+      let paperId = id[0 ..< cut]
+      let round = try: parseInt(id[cut + 2 .. ^1]) except ValueError: 0
+      let org = text.splitLines().filterIt(
+        not it.toLowerAscii().startsWith("#+review_request:")).join("\n")
+      let signoff = "--signoff" in args
+      var note = ""
+      if signoff:
+        let s = myIdentity.signSignoff(paperId)
+        if dagReady:
+          try: ledger.recordSignoff(s) except LedgerError: discard
+          collabBroadcast(signoffRecord(s))
+        note = toArchives(signoffRecord(s))
+      let m = CoauthorMessage(kind: mkReply, orcid: myIdentity.orcid,
+                              name: gitUserName(), id: id, paperId: paperId,
+                              round: round, signoff: signoff, org: org)
+      try:
+        discard sendMessage(archives, myIdentity, replyTo, m)
+      except ArchiveError as e:
+        return "dag: reply not sent: " & e.msg
+      a.msg = "dag: reply sent" & (if signoff: ", signed off " & paperId[0 ..< 8] else: "") & note
+      a.msg)
 
   registerCtlVerb("dag-pull", "replace the ledger with an archive's (replayed here)",
     proc(a: var App; args: seq[string]; body: string): string =
