@@ -41,8 +41,10 @@ tools.
 5. *Reviewer assignment, by rule* — from submission on, the author has no
    say in who reviews. A deterministic rule, seeded by the paper hash,
    draws a /candidate set/ from the eligible pool, minus conflicts (see
-   "Assignment by rule" below). Every candidate is notified; the first
-   ones to take it up review, until the required number is reached.
+   "Assignment by rule" below). Nobody sends invitations: every peer
+   derives the same candidate set from the ledger, so each candidate's
+   app finds out on its own. The first ones to take it up review, until
+   the required number is reached.
 6. *Peer review, anonymous* — the same CriticMarkup review buffer as
    stage 2, plus a verdict (=accept=, =reject=, =sendback=, =abstain=) and
    the optional =reproduced= attestation (§4). Reviews are signed but not
@@ -66,25 +68,49 @@ co-authors, or a candidate set chosen by rule), /what the verdict means/
 Reviewer identity is currently =git user.name=, and =dag-review= takes
 any reviewer id as an argument, so anyone can review as anyone. Requests
 need an address and responses need to be verifiable, so:
-- an identity is a key pair (the Tox key, or a signing key declared
-  against it, as in the IDEBT declaration record);
-- =#+AUTHOR= names resolve to identities through the address book;
-- sign-offs, invitation answers and reviews are signed.
+- an identity is a signing key pair, declared against the person's
+  ORCID iD (the IDEBT declaration record), held by the app;
+- =#+AUTHOR= names resolve to identities through the declarations on
+  the ledger (ORCID → key);
+- sign-offs and reviews are signed, peer reviews with a ring signature.
 
-*** A persistent request channel
-wkb-collab today is one live session at a time: =collabBroadcast=
-reaches the peers in that session and silently drops otherwise. Requests
-must reach a specific person, who may be offline:
-- an *address book* of Tox friends (key, name, ORCID optional);
-- *addressed messages* to one contact, not a broadcast to a session;
-- *store and forward*: an outgoing request queue retried until
-  delivered and acknowledged. Tox has no offline storage, so both ends
-  must be online at the same time. Delivery can be relayed through a
-  mutual contact later if this proves too slow.
+*** Transport: the DAG and the archive peers, no Tox
+Tox is not needed in the publication path. It needs both ends online at
+the same moment (a reviewer who opens Cartouche twice a week would rarely
+meet the author), it exposes each side's IP address to the other, and
+toxcore is a C dependency that was always hard to build on three systems.
+Instead, the review flow uses the same network as the ledger: the archive
+peers. Each archive holds two stores:
 
-This is generic messaging, so it belongs in wkb-collab, next to
-=registerCollabHandler=. wkb-dag-ledger defines the request kinds and the
-stage machine.
+1. *The DAG* — permanent, public, signed records. Everything public in
+   the flow is a record here, so it needs no message:
+   - /Requests are derived, not sent./ The candidate draw is a
+     deterministic rule over ledger data, so when a paper enters
+     =pending= every peer can compute who the candidates are. A light
+     peer asks "am I a candidate for anything?" and fills its inbox from
+     the answer.
+   - /Returning a peer review is appending a record:/ verdict, =reproduced=
+     attestation and ring signature, plus a pointer to the reviewer's
+     comments in the side store, encrypted to the authors' keys.
+   - Sign-offs (with submit), commits and status edges are records too.
+2. *A side store* — not permanent, not part of the DAG:
+   - /Blobs by content hash:/ paper files and review documents. DAG
+     records point at them; archives keep them while needed and can prune
+     them.
+   - /A short-lived encrypted mailbox/ for co-author rounds: drafts and
+     comments are unpublished work and must not sit on a permanent public
+     ledger, even encrypted (that would also reveal who writes with whom
+     before publication). Messages are encrypted to the recipient's key,
+     posted to several archives, and expire after delivery or a deadline.
+
+Clients talk to archives over plain HTTPS, posting to several and reading
+from several, so no single archive can drop or withhold a message
+unnoticed. There is still no central server: anyone can run an archive,
+and the DAG's state is checkable (state roots, below).
+
+What remains of wkb-collab: live co-editing over Tox for /writing/
+together in wkbenchless. That is a separate feature, outside the review
+and publication flow.
 
 *** An inbox in the editor
 One place for all requests, whichever package sent them: core already
@@ -130,9 +156,11 @@ Consequences for the rest of the design:
   balance (Chaum-style blind signatures). Until that exists, the reviewer
   share could go to a common pool instead.
 - *Fetching leaks:* if a reviewer downloads the paper only when they take
-  it up, whoever serves it learns which candidate reviewed. So the paper
-  is pushed to /every/ candidate with the request, and nobody fetches it
-  on demand.
+  it up, the archive serving it learns which candidate reviewed. So every
+  candidate's app downloads the paper as soon as it finds it is a
+  candidate, whether or not the reviewer takes it up; a download then says
+  nothing. Posting the review goes through an archive, so the author never
+  sees the reviewer's address (the archive does; Tor is an option later).
 - *Small networks:* the anonymity set can be no bigger than the eligible
   pool after conflicts. Below a minimum =K=, the paper waits rather than
   going out with weak anonymity.
@@ -140,7 +168,8 @@ Consequences for the rest of the design:
 *** Assignment by rule, field routing behind a threshold
 Assignment is by rule from the moment of submission. The rule:
 1. *Eligible pool:* identities with reviewing stake (§1), above the
-   trust floor, with an inbox reachable in the last N days.
+   trust floor, that have checked in with an archive in the last N days
+   (a signed liveness record).
 2. *Conflicts removed:* the paper's authors, their co-authors on
    committed papers, and anyone who signed off on this paper.
 3. *Field routing, only above a threshold:* while the network is small,
@@ -181,7 +210,7 @@ What a light peer keeps:
 |-------------------------------------------+----------------------------------------------|
 | Own keys, declarations, endorsements      | Identity; signing                            |
 | Requests to and from me, with their state | The inbox                                    |
-| Candidate sets I am in, and their papers  | Reviewing (pushed to me, see above)          |
+| Candidate sets I am in, and their papers  | Reviewing (fetched on candidacy, see above)  |
 | My own papers: descriptors, reviews, edges | Authoring; sign-offs; revisions             |
 | Descriptors of papers my =.bib= cites      | =dag-bib=, =dag-submit= (citations must exist) |
 | Status edges on those papers              | Warn on citing a retracted paper             |
@@ -198,8 +227,9 @@ deterministic anyone can find out which. One honest archive in the set is
 enough to expose a lie.
 
 =dag-sync= changes meaning: today it copies a whole ledger from a session
-peer; for a light peer it becomes "refresh my roots, my inbox and the
-records I keep". A full copy is =dag-sync --archive=.
+peer over Tox; for a light peer it becomes "refresh my roots, my inbox and
+the records I keep" from the archives. A full copy (running an archive)
+is =dag-sync --archive=.
 
 *** One request record
 #+begin_example
@@ -214,16 +244,18 @@ request {
   sig                # signature by `from`; a linkable ring signature for peer reviews
 }
 #+end_example
-Requests are not ledger entries. The ledger records only what the stages
-produce: sign-offs (with submit), reviews and verdicts, commits and
-status edges.
+Requests are not ledger entries. Peer-review requests are not even
+messages: they are the candidate sets, derived from the ledger.
+Co-author requests travel through the archives' short-lived mailbox. The
+ledger records only what the stages produce: sign-offs (with submit),
+reviews and verdicts, commits and status edges.
 
 ** Proposed verbs
 Names to settle; the split follows the package boundary.
 | Verb                      | Package       | Does                                             |
 |---------------------------+---------------+--------------------------------------------------|
-| =contacts=, =contact-add= | wkb-collab    | Address book (Tox friend by key)                 |
-| =inbox=                   | wkb-collab    | Open the request picker                          |
+| =inbox=                   | wkb-dag-ledger | Open the request picker (candidacies + mailbox)  |
+| =archives=                | wkb-dag-ledger | List / add the archive peers this client uses     |
 | =request-review=          | wkb-dag-ledger | Ask the co-authors (stage 2), new round each time |
 | =signoff=                 | wkb-dag-ledger | Approve the current content hash (stage 3)        |
 | =dag-submit=              | wkb-dag-ledger | Now requires all sign-offs; starts stage 5        |
@@ -578,7 +610,7 @@ No internal topology can amplify the entry mass.
 | IDEBT record              | Citation DAG                                                      |
 |---------------------------+-------------------------------------------------------------------|
 | Setting (seed agents)     | Genesis set (authors from the genesis registry)                   |
-| Declaration (agent ↔ key) | Author identity ↔ Tox key                                         |
+| Declaration (agent ↔ key) | ORCID iD ↔ signing key                                            |
 | Endorsement               | "I vouch for this researcher as a reviewer"                       |
 | Invalidation              | Revoking a declaration (lost key) or an endorsement               |
 | Quota                     | Submissions / reviews per period (replaces faucet as Sybil limit) |
@@ -595,9 +627,10 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [0/13]
-- [ ] Identities: key pairs instead of =git user.name=; =#+AUTHOR= names resolve through the address book; =dag-review= stops taking a reviewer id
-- [ ] wkb-collab: address book, addressed messages, store-and-forward queue with acknowledgements
+* Tasks: workflow alignment [0/14]
+- [ ] Identities: signing key pairs declared against ORCID, instead of =git user.name=; =#+AUTHOR= names resolve through declarations; =dag-review= stops taking a reviewer id
+- [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
+- [ ] Candidacy query: a light peer finds the candidate sets it is in and fetches those papers at once
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
 - [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; sign-off on a content hash; =dag-submit= requires all sign-offs
@@ -608,7 +641,7 @@ results follow from the code and data/. That is §4.
 - [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
 - [ ] Archive peers: full ledger, derived state, published state root
 - [ ] Push the paper to every candidate with the request (no on-demand fetch while under review)
-- [ ] Paper outline §5: replace "reviewer discovery is manual" with the request workflow
+- [ ] Paper outline §5 and §7: reviews travel through archive peers and the DAG, not Tox; reviewer discovery is the rule-based draw; drop "Tox as the review channel" from the novelties
 
 * Tasks: later — review app (Cartouche) [1/8]
 - [ ] Headless review core: ledger, bib, requests, signatures and otd import/export build without the editor
