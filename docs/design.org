@@ -309,6 +309,32 @@ Rules that keep it sound:
 - The merge is pure (base and replies in, merged text out), so it can be
   tested on its own and run again when a late reply arrives.
 
+*** Where the merge runs: Cartouche
+The merging moves into Cartouche, so the author of a round can work
+entirely in Word: Cartouche collects the replies, merges them, and hands
+back one document with every co-author's changes and comments as tracked
+changes. The merge engine already exists in org-tracked (=otd-import='s
+"hardened merge", a port of org-tracked-docx.el: the canonical org
+embedded in the docx plus one reviewer's tracked changes, merged paragraph
+by paragraph into org with CriticMarkup). Plan:
+- *Extract it* from =org_tracked.nim= into a library with no editor
+  dependency (=parseUnits=, =mergeContent= and helpers, the CriticMarkup
+  span conversion, =embedOrgSource=), used by both org-tracked and
+  Cartouche.
+- *Per reply:* docx -> org with tracked changes (pandoc), merged onto the
+  round's canonical org -> one CriticMarkup text per co-author.
+- *Across replies:* the union of the per-reply edits (above), conflicts as
+  tagged alternatives.
+- *Back to Word:* the merged org -> docx with tracked changes (the
+  otd-export path), the canonical org embedded again; this is both the
+  author's merged copy and the update sent to co-authors who have not
+  started.
+Decision to make: the conversions use pandoc. Cartouche either finds
+pandoc on the system, ships it (about 150 MB on each platform), or reads
+and writes the tracked changes in the docx XML itself (=w:ins=, =w:del=,
+comments), which needs no pandoc for the tracked-change side but has to
+reproduce what pandoc does for the rest of the document.
+
 *** Reviewing after someone else has finished
 Co-authors need not review in parallel, blind to each other. When one
 co-author has returned their review, the next one should start from the
@@ -742,7 +768,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [11/22]
+* Tasks: workflow alignment [11/23]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
@@ -752,6 +778,7 @@ results follow from the code and data/. That is §4.
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
 - [X] Sign-off: the paper id covers a content hash of the manuscript text; each co-author signs that id (=dag-signoff=, or Cartouche's "Sign off" on return); on a =--signed= ledger =submit= refuses until every author has signed this exact version. Tests written, not yet run
 - [ ] Merge the replies of a round: each reply normalised to org with CriticMarkup against the round's base (otd-import for Word), turned into author-tagged edits, the union applied, overlapping edits shown as tagged alternatives with a conflict comment; one merged buffer per round; only the replier's own changes count from a copy that already held others'. A pure, testable merge
+- [ ] Move the merge into Cartouche: extract org-tracked's merge core into an editor-free library shared by org-tracked and Cartouche; Cartouche collects a round's replies, merges them and returns one Word file with all changes and comments tracked. Decide how pandoc is provided (system, bundled, or native docx tracked-change reading/writing)
 - [ ] Sequential co-author review: when a reply arrives, send the merged version (earlier changes and comments as CriticMarkup) as an update of the request to co-authors who have not opened their copy; Cartouche swaps unopened items for the update and flags opened ones
 - [X] Co-author review rounds through the archives' mailbox (=src/wkbmail.nim=): =request-review= sends each co-author with a declared key the Word copy and the org text of this version, a new round each time; every message is signed by its sender and sealed to its recipient. =dag-mail= saves replies next to the manuscript (=<name>.r<round>.<ORCID>.docx/.org=, to merge with otd-import) and requests in =<data dir>/wkb-dag/inbox/=; =review-reply [--signoff]= answers from the editor; Cartouche takes requests into its top pile and sends returned ones back. A sign-off names the version that was sent. Envelope tests written, not yet run
 - [X] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw (=dag-extend=); =dag-candidates= verifies it. =dag-init --rule [--draw=K/min]=; trust floor and liveness still to add to the pool. Tests written, not yet run
