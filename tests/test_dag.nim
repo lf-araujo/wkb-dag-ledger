@@ -542,6 +542,45 @@ block:
         if t > share: ok = false
     ok
 
+# -- revisions: answering a send-back --------------------------------------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let mallory = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(1000, @[alice.keyId, "bob@tox", "carol@tox", "dave@tox"])
+  let refs = @[Reference(text: "Smith (2019) A Book")]
+  let v1 = makePaper("Draft", @[alice.keyId], @[], content = "v1", references = refs)
+  l.submit(v1)
+  let seed = l.pending[0].seed
+  l.addReview(v1.id, Review(paperId: v1.id, reviewerId: "bob@tox", verdict: rvSendBack))
+  let v2 = makePaper("Draft", @[alice.keyId], @[], content = "v2", references = refs)
+  try:
+    l.revise(mallory.signRevision(v1.id, v2))
+    check "only an author can revise", false
+  except LedgerError:
+    check "only an author can revise", true
+  try:
+    l.revise(alice.signRevision(v1.id,
+      makePaper("Draft", @[alice.keyId, "carol@tox"], @[], content = "v2", references = refs)))
+    check "a revision keeps the authors", false
+  except LedgerError:
+    check "a revision keeps the authors", true
+  l.revise(alice.signRevision(v1.id, v2, response = "ab".repeat(32)))
+  let reg = l.pending[0]
+  check "the revision replaces the pending paper", reg.paper.id == v2.id
+  check "same draw seed", reg.seed == seed
+  check "revision counted, response kept", reg.revision == 1 and reg.responses == @["ab".repeat(32)]
+  check "earlier reviews kept apart", reg.previous.len == 1 and reg.reviews.len == 0
+  check "history of versions", reg.history == @[v1.id]
+  l.addReview(v2.id, Review(paperId: v2.id, reviewerId: "bob@tox", verdict: rvAccept))
+  check "the same reviewer reviews the new version", l.pending[0].reviews.len == 1
+  for r in ["carol@tox", "dave@tox"]:
+    l.addReview(v2.id, Review(paperId: v2.id, reviewerId: r, verdict: rvAccept))
+  var done = l.pending[0]
+  let bobBefore = l.balances["bob@tox"]
+  l.commit(done)
+  check "the revision is committed", l.isCommitted(v2.id) and not l.isCommitted(v1.id)
+  check "the send-back review is paid once", l.balances["bob@tox"] == bobBefore + 1
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

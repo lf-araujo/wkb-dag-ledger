@@ -105,6 +105,20 @@ type
     height*: int                ## ledger height (`order.len`) the draw used
     extensions*: int            ## extension draws so far
     candidates*: seq[string]    ## the drawn candidate set; empty = waiting
+    revision*: int              ## 0 as submitted, then 1, 2, ... per revision
+    previous*: seq[Review]      ## reviews of the earlier versions, in order
+    responses*: seq[string]     ## per revision: the authors' response letter
+                                ## (archive address, "" if none)
+    history*: seq[PaperId]      ## the earlier versions' ids, oldest first
+
+  Revision* = object
+    ## The authors' answer to a send-back: a new version of a pending paper,
+    ## with their response to the reviewers, signed by one of its authors.
+    old*: PaperId
+    paper*: Paper
+    response*: string           ## archive address of the response letter
+    signer*: string             ## key id of the author who posts it
+    signature*: string          ## by signer, over `revisionText`
 
   StatusKind* = enum
     skRetracts = "retracts"     ## the paper is withdrawn
@@ -373,6 +387,48 @@ proc submit*(l: var Ledger; p: Paper) =
       raise newException(LedgerError, "missing sign-off from " & missing.join(", "))
   l.queue(p)
 
+proc revisionText*(r: Revision): string =
+  ## The exact bytes a revision signs.
+  "wkb-dag revision\nold " & r.old & "\nnew " & r.paper.id & "\nresponse " & r.response
+
+proc signRevision*(id: Identity; old: PaperId; paper: Paper; response = ""): Revision =
+  result = Revision(old: old, paper: paper, response: response, signer: id.keyId)
+  result.signature = id.sign(result.revisionText)
+
+proc revise*(l: var Ledger; r: Revision) =
+  ## Replace a pending paper with its revision. The draw stays (same seed,
+  ## height, candidates, extensions), so the same anonymous reviewers see
+  ## the new version under the same link tags; the reviews so far move to
+  ## `previous`, and the new version is reviewed afresh. Refused unless it
+  ## is signed by an author of the old version, keeps the same authors,
+  ## validates as a paper, and (with `requireSignatures`) every author
+  ## signed off the new version.
+  var i = -1
+  for k, reg in l.pending:
+    if reg.paper.id == r.old: i = k
+  if i < 0: raise newException(LedgerError, "no pending paper " & r.old)
+  let old = l.pending[i].paper
+  if r.signer notin old.authors:
+    raise newException(LedgerError, "a revision must come from one of the authors")
+  if not verify(r.signer, r.revisionText, r.signature):
+    raise newException(LedgerError, "revision signature does not verify")
+  if l.isRevoked(r.signer):
+    raise newException(LedgerError, "revision by a revoked key")
+  if r.paper.authors.sorted != old.authors.sorted:
+    raise newException(LedgerError, "a revision keeps the same authors")
+  let err = l.validate(r.paper)
+  if err.len > 0: raise newException(LedgerError, err)
+  if l.requireSignatures:
+    let missing = l.missingSignoffs(r.paper)
+    if missing.len > 0:
+      raise newException(LedgerError, "missing sign-off from " & missing.join(", "))
+  l.pending[i].history.add old.id
+  l.pending[i].previous.add l.pending[i].reviews
+  l.pending[i].reviews.setLen 0
+  l.pending[i].responses.add r.response
+  inc l.pending[i].revision
+  l.pending[i].paper = r.paper
+
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a
   ## committed paper. A coin balance is NOT stake: the faucet gives every
@@ -636,9 +692,10 @@ proc commit*(l: var Ledger; reg: var Registration) =
           l.balances[key] = l.balances.getOrDefault(key, 0) + each
         else:
           l.held[orcid] = l.held.getOrDefault(orcid, 0) + each
-  # reward every completed review, whatever the verdict
+  # reward every completed review, whatever the verdict, of this version and
+  # of the earlier ones a revision answered (one share per reviewer)
   var reviewers: seq[string]
-  for r in reg.reviews:
+  for r in reg.previous & reg.reviews:
     if r.verdict != rvAbstain and r.reviewerId notin reviewers:
       reviewers.add r.reviewerId
   if reviewers.len > 0 and reviewPortion > 0:

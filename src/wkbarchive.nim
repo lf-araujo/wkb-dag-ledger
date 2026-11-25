@@ -211,6 +211,8 @@ proc candidacies(a: Archive; key: string): JsonNode =
       entry["seed"] = %reg.seed
       entry["height"] = %reg.height
       entry["candidates"] = %reg.candidates
+      entry["revision"] = %reg.revision
+      entry["response"] = %(if reg.responses.len > 0: reg.responses[^1] else: "")
       var ring: seq[string]
       for p in a.ledger.ringOf(reg, reg.candidates.len): ring.add p.ringKeyId
       entry["ring"] = %ring
@@ -242,6 +244,8 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         let record = parseJson(req.body)
         if record{"t"}.getStr == rkPaper:
           await a.importReferences(record)
+        elif record{"t"}.getStr == rkRevision and not record{"paper"}.isNil:
+          await a.importReferences(record["paper"])
         let what = a.append(record)
         note what
         await req.jsonReply(Http200, %*{"index": a.log.len - 1, "root": a.root,

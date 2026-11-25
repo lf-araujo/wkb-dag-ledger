@@ -24,8 +24,9 @@ const
   rkReview* = "dag-review"
   rkExtend* = "dag-extend"
   rkRevocation* = "dag-revocation"
+  rkRevision* = "dag-revision"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
-                  rkPaper, rkReview, rkExtend, rkRevocation]
+                  rkPaper, rkReview, rkExtend, rkRevocation, rkRevision]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -80,6 +81,10 @@ proc reviewRecord*(r: Review): JsonNode =
 
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
+
+proc revisionRecord*(r: Revision): JsonNode =
+  %*{"t": rkRevision, "old": r.old, "paper": paperRecord(r.paper),
+     "response": r.response, "signer": r.signer, "signature": r.signature}
 
 proc revocationRecord*(r: Revocation): JsonNode =
   %*{"t": rkRevocation, "key": r.key, "issued": r.issued, "reason": r.reason,
@@ -195,6 +200,13 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     l.addReview(r.paperId, r)
     if l.commitIfReady(r.paperId): "committed " & r.paperId
     else: "review of " & r.paperId
+  of rkRevision:
+    if j{"paper"}.isNil: raise newException(LedgerError, "record lacks 'paper'")
+    let r = Revision(old: j.str("old"), paper: paperOf(j["paper"]),
+                     response: j{"response"}.getStr, signer: j.str("signer"),
+                     signature: j.str("signature"))
+    l.revise(r)
+    "revised " & r.old & " -> " & r.paper.id
   of rkRevocation:
     let r = revocationOf(j)
     l.recordRevocation(r)
