@@ -798,7 +798,7 @@ results follow from the code and data/. That is §4.
 - [ ] =dag-status=, =dag-citedby=, =dag-bib= show paper status and warn on citing a retracted paper
 - [X] Endorsement records (signed, withdrawable) and IDEBT trust computed from the ledger (=trustScores=): seeds = founders, agents = ORCID iDs grouping their declared keys, integer parts of =trustUnit= so every peer gets the same numbers; the archive answers =/trust?key==
 - [X] Trust floor for the eligible pool (=trustFloor=, set at genesis; 0 = off): only identities whose IDEBT trust reaches it can be drawn; a draw records how many endorsements it used (=trustAt=) so it stays verifiable. Acceptance = 3 distinct ring signatures from the candidate set (done with the ring reviews)
-- [ ] =dag-review= never runs babel blocks; sandboxed reproduction with an optional =reproduced= attestation
+- [-] Reproducibility: a paper's artifacts (data, code, lockfiles on the archives, cited as =wkb:<address>=) are part of its id; a review carries an optional =reproduced= (yes/no) attestation under its signature, ring reviews included; Cartouche's review form asks for it. Still to do: the sandboxed runner (bubblewrap/Landlock, no network, scratch only) and weighting reproduced acceptances
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 

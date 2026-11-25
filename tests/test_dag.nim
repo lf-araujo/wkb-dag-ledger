@@ -677,6 +677,19 @@ block:
   check "with a floor, unendorsed authors are out", "e@tox" notin m.eligiblePool(m.order.len)
   check "founders hold trust", alice.keyId in m.eligiblePool(m.order.len)
 
+# -- reproducibility: artifacts in the paper id, the attestation in the review ------
+block:
+  let data = @[Artifact(name: "twins.csv", address: "ab".repeat(32))]
+  let a = makePaper("Repro", @["alice@tox"], @[], references = @[Reference(text: "x")],
+                    artifacts = data)
+  check "artifacts are part of the id",
+    a.id != makePaper("Repro", @["alice@tox"], @[], references = @[Reference(text: "x")]).id
+  let r1 = Review(paperId: a.id, reviewerId: "bob@tox", verdict: rvAccept)
+  var r2 = r1
+  r2.reproduced = "yes"
+  check "the attestation is signed", r1.reviewText != r2.reviewText
+  check "without it the signed text is unchanged", "reproduced" notin r1.reviewText
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

@@ -75,12 +75,13 @@ proc paperRecord*(p: Paper; extensions = 0): JsonNode =
   %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
      "content": p.content, "blob": p.blob, "extensions": extensions,
      "references": p.references.mapIt(%*{"doi": it.doi, "text": it.text}),
+     "artifacts": p.artifacts.mapIt(%*{"name": it.name, "address": it.address}),
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
 
 proc reviewRecord*(r: Review): JsonNode =
   %*{"t": rkReview, "paperId": r.paperId, "reviewer": r.reviewerId,
      "verdict": $r.verdict, "comment": r.comment, "signature": r.signature,
-     "ringSize": r.ringSize, "commentsRef": r.commentsRef,
+     "ringSize": r.ringSize, "reproduced": r.reproduced, "commentsRef": r.commentsRef,
      "commentsKeys": r.commentsKeys}
 
 proc extendRecord*(paperId: PaperId): JsonNode =
@@ -139,8 +140,12 @@ proc paperOf*(j: JsonNode): Paper =
   var references: seq[Reference]
   for r in j{"references"}.getElems:
     references.add Reference(doi: r{"doi"}.getStr, text: r{"text"}.getStr)
+  var artifacts: seq[Artifact]
+  for a in j{"artifacts"}.getElems:
+    artifacts.add Artifact(name: a{"name"}.getStr, address: a{"address"}.getStr)
   result = makePaper(j.str("title"), j.strs("authors"), citations,
-                     content = j{"content"}.getStr, references = references)
+                     content = j{"content"}.getStr, references = references,
+                     artifacts = artifacts)
   if j{"id"}.getStr.len > 0 and j["id"].getStr != result.id:
     raise newException(LedgerError, "paper id does not match its content")
   result.blob = j{"blob"}.getStr
@@ -152,7 +157,7 @@ proc reviewOf*(j: JsonNode): Review =
   Review(paperId: j.str("paperId"), reviewerId: j.str("reviewer"),
          verdict: verdict, comment: j{"comment"}.getStr,
          signature: j{"signature"}.getStr, ringSize: j{"ringSize"}.getInt,
-         commentsRef: j{"commentsRef"}.getStr,
+         commentsRef: j{"commentsRef"}.getStr, reproduced: j{"reproduced"}.getStr,
          commentsKeys: j{"commentsKeys"}.getElems.mapIt(it.getStr))
 
 # -- applying ------------------------------------------------------------------

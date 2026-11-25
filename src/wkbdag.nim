@@ -65,6 +65,12 @@ type
     doi*: string
     text*: string
 
+  Artifact* = object
+    ## A file the paper's results come from -- data, code, a lockfile --
+    ## stored on the archives and cited as "wkb:<address>".
+    name*: string
+    address*: string            ## BLAKE2b-256 of the file's manifest (wkbfiles)
+
   Paper* = object
     id*: PaperId              ## hash of title + authors + citations + references
     title*: string
@@ -77,6 +83,7 @@ type
     references*: seq[Reference]  ## every other work cited (part of the id)
     imported*: bool           ## imported by DOI, not reviewed on the DAG
     authorOrcids*: seq[string]   ## imported: each author's ORCID iD or ""
+    artifacts*: seq[Artifact]    ## data/code/lockfiles behind the results (in the id)
 
   SignOff* = object
     ## A co-author's consent: "I am an author of this paper, as it stands".
@@ -95,6 +102,8 @@ type
     comment*: string
     signature*: string        ## hex, by reviewerId over `reviewText`; for a
                               ## ring review, the encoded ring signature
+    reproduced*: string       ## "yes" / "no": the reviewer re-ran the analysis and
+                              ## got / did not get the reported results; "" not tried
     ringSize*: int            ## 0: identified review; n: ring-signed over the
                               ## first n candidates (reviewerId = its link tag)
     commentsRef*: string      ## the reviewed document (author metadata
@@ -190,7 +199,8 @@ type
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
                 citations: seq[Citation]; content = "";
-                references: seq[Reference] = @[]): PaperId =
+                references: seq[Reference] = @[];
+                artifacts: seq[Artifact] = @[]): PaperId =
   ## A deterministic, self-certifying ID: the same content always hashes
   ## to the same ID, so peers independently verify identity. The content
   ## hash enters only when present, so papers without one keep their IDs.
@@ -201,6 +211,7 @@ proc paperHash*(title: string; authors: seq[string];
   for r in references:
     text.add(if r.doi.len > 0: "ref doi:" & r.doi.toLowerAscii else: "ref text:" & r.text)
     text.add "\n"
+  for a in artifacts: text.add "artifact " & a.address & " " & a.name & "\n"
   $secureHash(text)
 
 proc contentHash*(manuscript: string): string =
@@ -210,13 +221,14 @@ proc contentHash*(manuscript: string): string =
 proc makePaper*(title: string; authors: seq[string];
                 citations: seq[Citation];
                 fee = defaultFee; content = "";
-                references: seq[Reference] = @[]): Paper =
+                references: seq[Reference] = @[];
+                artifacts: seq[Artifact] = @[]): Paper =
   ## Build a Paper with its self-certifying ID (the hash covers title +
   ## authors + citations + content hash, so the same content always yields
   ## the same node).
-  Paper(id: paperHash(title, authors, citations, content, references),
+  Paper(id: paperHash(title, authors, citations, content, references, artifacts),
         title: title, authors: authors, citations: citations, fee: fee,
-        content: content, references: references)
+        content: content, references: references, artifacts: artifacts)
 
 # -- validation ---------------------------------------------------------------
 proc edgesOf*(l: Ledger; p: Paper): seq[PaperId] =
@@ -661,8 +673,10 @@ proc resolveAuthors*(l: Ledger; authors: seq[string]): seq[string] =
   for a in authors: result.add l.resolveAuthor(a)
 
 proc commentsText(r: Review): string =
-  ## The comments' address and sealed keys, when there are any (so reviews
-  ## without them sign the same bytes as before).
+  ## The comments' address and sealed keys, and the reproduction
+  ## attestation, when there are any (so reviews without them sign the
+  ## same bytes as before).
+  if r.reproduced.len > 0: result.add "\nreproduced " & r.reproduced
   if r.commentsRef.len > 0:
     result = "\ncomments " & r.commentsRef
     for k in r.commentsKeys: result.add "\nkey " & k
@@ -801,6 +815,13 @@ proc acceptCount*(reg: Registration): int =
   ## How many reviews carry an accepting verdict.
   for r in reg.reviews:
     if r.verdict == rvAccept: inc result
+
+proc reproducedCount*(reg: Registration): tuple[yes, no: int] =
+  ## How many reviews of the current version attest a reproduction (and how
+  ## many attempted it and failed). Not yet weighted into acceptance.
+  for r in reg.reviews:
+    if r.reproduced == "yes": inc result.yes
+    elif r.reproduced == "no": inc result.no
 
 proc readyToCommit*(l: Ledger; reg: Registration): bool =
   ## True once at least `minReviewers` DISTINCT reviewers accepted (one
