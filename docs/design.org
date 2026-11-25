@@ -628,8 +628,9 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [1/15]
-- [ ] Identities: signing key pairs declared against ORCID, instead of =git user.name=; =#+AUTHOR= names resolve through declarations; =dag-review= stops taking a reviewer id
+* Tasks: workflow alignment [2/16]
+- [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
+- [ ] Identities, use: wkbenchless and Cartouche create and hold the key; =#+AUTHOR= names resolve through declarations; =dag-review= signs and stops taking a reviewer id; turn =requireSignatures= on
 - [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
 - [ ] Candidacy query: a light peer finds the candidate sets it is in and fetches those papers at once
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs

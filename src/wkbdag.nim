@@ -26,7 +26,8 @@
 
 import std/[tables, strutils, sequtils]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
-import wkbbib
+import wkbbib, wkbidentity
+export wkbidentity
 
 const
   minReviewers* = 3            ## the consensus threshold
@@ -52,9 +53,10 @@ type
 
   Review* = object
     paperId*: PaperId
-    reviewerId*: string       ## reviewer's Tox ID
+    reviewerId*: string       ## reviewer's identity (a key id once signed)
     verdict*: ReviewVerdict
     comment*: string
+    signature*: string        ## hex, by reviewerId over `reviewText`
 
   Registration* = object
     paper*: Paper
@@ -92,6 +94,8 @@ type
     genesisDoi*: Table[string, PaperId]  ## DOI -> DAG ID (imported papers)
     founders*: seq[string]               ## genesis members (reviewing stake)
     edges*: seq[StatusEdge]              ## status edges, in issue order
+    declarations*: Table[string, Declaration]  ## key id -> ORCID declaration
+    requireSignatures*: bool             ## reviews must be signed by a declared key
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -155,9 +159,46 @@ proc hasStake*(l: Ledger; identity: string): bool =
     if identity in p.authors: return true
   false
 
+# -- identities: ORCID declarations, signed reviews ----------------------------
+proc recordDeclaration*(l: var Ledger; d: Declaration) =
+  ## Record "this ORCID iD controls this key". The declaration must be
+  ## signed by the key; a key cannot be re-declared for another ORCID iD.
+  if not d.valid:
+    raise newException(LedgerError, "invalid declaration for " & d.orcid)
+  if l.declarations.hasKey(d.key) and l.declarations[d.key].orcid != d.orcid:
+    raise newException(LedgerError, "key already declared for another ORCID iD")
+  l.declarations[d.key] = d
+
+proc orcidOf*(l: Ledger; key: string): string =
+  ## The ORCID iD a key is declared for, or "".
+  if l.declarations.hasKey(key): l.declarations[key].orcid else: ""
+
+proc keysOf*(l: Ledger; orcid: string): seq[string] =
+  ## Every key declared for an ORCID iD (a person may hold several).
+  for key, d in l.declarations:
+    if d.orcid == orcid: result.add key
+
+proc reviewText*(r: Review): string =
+  ## The exact bytes a review signs.
+  "wkb-dag review\npaper " & r.paperId & "\nreviewer " & r.reviewerId &
+    "\nverdict " & $r.verdict & "\ncomment " & r.comment
+
+proc signReview*(id: Identity; paperId: PaperId; verdict: ReviewVerdict;
+                 comment = ""): Review =
+  ## A review signed by `id`; the reviewer is its key id.
+  result = Review(paperId: paperId, reviewerId: id.keyId, verdict: verdict,
+                  comment: comment)
+  result.signature = id.sign(result.reviewText)
+
 proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
   ## Record a review on a pending paper. Raises LedgerError if the reviewer
-  ## has no stake, reviews their own paper, or has already reviewed it.
+  ## has no stake, reviews their own paper, or has already reviewed it; with
+  ## `requireSignatures`, also if it is not signed by a declared key.
+  if l.requireSignatures:
+    if not l.declarations.hasKey(r.reviewerId):
+      raise newException(LedgerError, "reviewer key is not declared: " & r.reviewerId)
+    if not verify(r.reviewerId, r.reviewText, r.signature):
+      raise newException(LedgerError, "review signature does not verify")
   if not l.hasStake(r.reviewerId):
     raise newException(LedgerError,
       "reviewer has no stake (no committed papers, no balance): " & r.reviewerId)

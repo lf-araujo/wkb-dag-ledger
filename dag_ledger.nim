@@ -51,7 +51,9 @@ proc ledgerJson(l: Ledger): JsonNode =
                  "reason": e.reason, "replacement": e.replacement}
   %*{"t": "dag-ledger", "papers": papers, "balances": balances, "genesis": genesis,
      "order": l.order.mapIt(newJString(it)), "founders": l.founders,
-     "edges": edges}
+     "edges": edges, "requireSignatures": l.requireSignatures,
+     "declarations": toSeq(l.declarations.values).mapIt(
+       %*{"orcid": it.orcid, "key": it.key, "issued": it.issued, "sig": it.sig})}
 
 proc citationsOf(j: JsonNode): seq[Citation] =
   for c in j["citations"]:
@@ -83,7 +85,8 @@ proc onDagReview(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
       of "rvAbstain": rvAbstain
       else: rvAccept
     ledger.addReview(pid, Review(paperId: pid, reviewerId: j["reviewer"].getStr(),
-                                 verdict: verdict, comment: ""))
+                                 verdict: verdict, comment: j{"comment"}.getStr(),
+                                 signature: j{"signature"}.getStr()))
     for i in 0 ..< ledger.pending.len:
       if ledger.pending[i].paper.id == pid:
         if ledger.readyToCommit(ledger.pending[i]):
@@ -125,6 +128,15 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
                              issuers: e["issuers"].mapIt(it.getStr()),
                              reason: e{"reason"}.getStr(),
                              replacement: e{"replacement"}.getStr())
+    l.requireSignatures = j{"requireSignatures"}.getBool()
+    for d in j{"declarations"}.getElems():
+      try:
+        l.recordDeclaration(Declaration(orcid: d["orcid"].getStr(),
+                                        key: d["key"].getStr(),
+                                        issued: d["issued"].getStr(),
+                                        sig: d["sig"].getStr()))
+      except LedgerError:
+        discard                     # an invalid declaration is not adopted
     ledger = l
     dagReady = true
     app.msg = "dag: synced (" & $l.papers.len & " papers)"
