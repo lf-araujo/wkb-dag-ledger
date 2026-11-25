@@ -23,8 +23,9 @@ const
   rkPaper* = "dag-paper"
   rkReview* = "dag-review"
   rkExtend* = "dag-extend"
+  rkRevocation* = "dag-revocation"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
-                  rkPaper, rkReview, rkExtend]
+                  rkPaper, rkReview, rkExtend, rkRevocation]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -78,6 +79,10 @@ proc reviewRecord*(r: Review): JsonNode =
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
 
+proc revocationRecord*(r: Revocation): JsonNode =
+  %*{"t": rkRevocation, "key": r.key, "issued": r.issued, "reason": r.reason,
+     "sig": r.sig}
+
 # -- decoding ------------------------------------------------------------------
 
 proc str(j: JsonNode; key: string): string =
@@ -94,6 +99,10 @@ proc strs(j: JsonNode; key: string): seq[string] =
 proc declarationOf*(j: JsonNode): Declaration =
   Declaration(orcid: j.str("orcid"), key: j.str("key"), issued: j.str("issued"),
               ring: j{"ring"}.getStr, sig: j.str("sig"))
+
+proc revocationOf*(j: JsonNode): Revocation =
+  Revocation(key: j.str("key"), issued: j.str("issued"), reason: j{"reason"}.getStr,
+             sig: j.str("sig"))
 
 proc signoffOf*(j: JsonNode): SignOff =
   SignOff(paperId: j.str("paperId"), signer: j.str("signer"),
@@ -180,6 +189,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     l.addReview(r.paperId, r)
     if l.commitIfReady(r.paperId): "committed " & r.paperId
     else: "review of " & r.paperId
+  of rkRevocation:
+    let r = revocationOf(j)
+    l.recordRevocation(r)
+    "revoked " & r.key
   of rkExtend:
     let pid = j.str("paperId")
     l.extendDraw(pid)

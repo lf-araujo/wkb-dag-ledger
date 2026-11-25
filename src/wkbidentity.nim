@@ -185,12 +185,14 @@ proc open*(id: Identity; sealed: string): string =
 
 # -- storage -------------------------------------------------------------------
 
+proc identityJson(id: Identity): string =
+  $(%*{"orcid": id.orcid, "public": toHex(id.public), "secret": toHex(id.secret),
+       "ringSecret": scalarHex(id.ringSecret)})
+
 proc saveIdentity*(id: Identity; path: string) =
   ## Write the identity (with its secret key) readable by the owner only.
   createDir(path.parentDir)
-  writeFile(path, $(%*{"orcid": id.orcid, "public": toHex(id.public),
-                       "secret": toHex(id.secret),
-                       "ringSecret": scalarHex(id.ringSecret)}))
+  writeFile(path, identityJson(id))
   setFilePermissions(path, {fpUserRead, fpUserWrite})
 
 proc loadIdentity*(path: string): Identity =
@@ -218,3 +220,123 @@ proc loadIdentity*(path: string): Identity =
   if addRing:
     (result.ringSecret, result.ringPublic) = newRingKey()
     result.saveIdentity(path)
+
+# -- backup and recovery code ----------------------------------------------------
+# A key that exists only on one computer is lost with it. A backup is the
+# identity file encrypted with a key derived (Argon2id) from a recovery code
+# the app generates and shows once: 160 random bits in 32 base-32 letters,
+# written down by the person. The backup file can sit anywhere (a USB stick,
+# a cloud folder); without the code it is useless.
+
+const recoveryAlphabet = "ABCDEFGHJKMNPQRSTVWXYZ0123456789"   # no I, L, O, U
+
+proc newRecoveryCode*(): string =
+  ## 32 letters in groups of four, e.g. "K7QM-2XTA-...".
+  ensureSodium()
+  var raw: array[20, byte]
+  randombytes_buf(addr raw[0], csize_t(raw.len))
+  var bits, value = 0
+  var letters = ""
+  for b in raw:
+    value = (value shl 8) or int(b)
+    bits += 8
+    while bits >= 5:
+      bits -= 5
+      letters.add recoveryAlphabet[(value shr bits) and 31]
+  for i, c in letters:
+    if i > 0 and i mod 4 == 0: result.add '-'
+    result.add c
+
+proc normaliseCode(code: string): string =
+  ## Upper case, no separators; the letters people confuse read as digits.
+  for c in code.toUpperAscii:
+    case c
+    of 'O': result.add '0'
+    of 'I', 'L': result.add '1'
+    of '-', ' ': discard
+    else: result.add c
+
+proc codeKey(code: string; salt: openArray[byte]): array[aeadKeyBytes, byte] =
+  let c = normaliseCode(code)
+  if crypto_pwhash(addr result[0], culonglong(aeadKeyBytes), c.cstring, culonglong(c.len),
+                   unsafeAddr salt[0], culonglong(pwhashOpsInteractive),
+                   csize_t(pwhashMemInteractive), cint(pwhashAlgArgon2id13)) != 0:
+    raise newException(IdentityError, "out of memory deriving the backup key")
+
+proc backupIdentity*(id: Identity; code: string): string =
+  ## The identity encrypted with `code` (JSON text, safe to store anywhere).
+  ensureSodium()
+  var salt: array[pwhashSaltBytes, byte]
+  var nonce: array[aeadNonceBytes, byte]
+  randombytes_buf(addr salt[0], csize_t(salt.len))
+  randombytes_buf(addr nonce[0], csize_t(nonce.len))
+  var key = codeKey(code, salt)
+  let plain = identityJson(id)
+  var box = newString(plain.len + aeadTagBytes)
+  var boxLen: culonglong
+  if crypto_aead_xchacha20poly1305_ietf_encrypt(cast[ptr byte](addr box[0]), addr boxLen,
+      plain.bytesPtr, plain.len.culonglong, nil, 0, nil, addr nonce[0], addr key[0]) != 0:
+    raise newException(IdentityError, "backup encryption failed")
+  $(%*{"t": "wkb-identity-backup", "orcid": id.orcid, "key": id.keyId,
+       "salt": toHex(salt), "nonce": toHex(nonce), "box": toHex(box.toOpenArrayByte(0, int(boxLen) - 1))})
+
+proc restoreIdentity*(backup, code: string): Identity =
+  ## The identity in a backup; raises IdentityError if the code is wrong or
+  ## the backup was altered.
+  ensureSodium()
+  var salt: array[pwhashSaltBytes, byte]
+  var nonce: array[aeadNonceBytes, byte]
+  var box: string
+  try:
+    let j = parseJson(backup)
+    if j["t"].getStr != "wkb-identity-backup":
+      raise newException(IdentityError, "not a key backup")
+    salt = fromHex[pwhashSaltBytes](j["salt"].getStr)
+    nonce = fromHex[aeadNonceBytes](j["nonce"].getStr)
+    let h = j["box"].getStr
+    for k in countup(0, h.len - 2, 2): box.add char(parseHexInt(h[k .. k + 1]))
+  except JsonParsingError, KeyError, ValueError:
+    raise newException(IdentityError, "not a key backup")
+  if box.len < aeadTagBytes: raise newException(IdentityError, "backup too short")
+  var key = codeKey(code, salt)
+  var plain = newString(box.len - aeadTagBytes)
+  var plainLen: culonglong
+  if crypto_aead_xchacha20poly1305_ietf_decrypt(plain.bytesPtr, addr plainLen, nil,
+      box.bytesPtr, box.len.culonglong, nil, 0, addr nonce[0], addr key[0]) != 0:
+    raise newException(IdentityError, "wrong recovery code, or the backup was altered")
+  plain.setLen int(plainLen)
+  # reuse the file loader's checks (ORCID, matching key pair)
+  let tmp = getTempDir() / "wkb-restore-" & $getCurrentProcessId() & ".json"
+  writeFile(tmp, plain)
+  setFilePermissions(tmp, {fpUserRead, fpUserWrite})
+  try:
+    result = loadIdentity(tmp)
+  finally:
+    removeFile(tmp)
+
+# -- revocation --------------------------------------------------------------------
+# "This key must no longer be trusted", signed by the key itself. Made at
+# any time while the key is at hand -- best right after creating it, kept
+# apart from the computer like a backup -- and published when the key is
+# lost or stolen. Once the ledger has it, the key signs nothing new.
+
+type
+  Revocation* = object
+    key*: string           ## the key id being revoked
+    issued*: string        ## ISO date it was made
+    reason*: string
+    sig*: string           ## by `key`, over `revocationText`
+
+proc revocationText*(r: Revocation): string =
+  "wkb-dag revocation\nkey " & r.key & "\nissued " & r.issued & "\nreason " & r.reason
+
+proc revoke*(id: Identity; issued: string; reason = "revoked by its owner"): Revocation =
+  result = Revocation(key: id.keyId, issued: issued, reason: reason)
+  result.sig = id.sign(result.revocationText)
+
+proc valid*(r: Revocation): bool =
+  verify(r.key, r.revocationText, r.sig)
+
+proc revocationJson*(r: Revocation): string =
+  $(%*{"t": "dag-revocation", "key": r.key, "issued": r.issued, "reason": r.reason,
+       "sig": r.sig})

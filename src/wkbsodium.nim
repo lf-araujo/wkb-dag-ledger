@@ -26,6 +26,10 @@ const
   aeadKeyBytes* = 32            ## XChaCha20-Poly1305 key
   aeadNonceBytes* = 24
   aeadTagBytes* = 16
+  pwhashSaltBytes* = 16
+  pwhashOpsInteractive* = 2'u64          ## crypto_pwhash_argon2id interactive
+  pwhashMemInteractive* = 67108864       ## 64 MiB
+  pwhashAlgArgon2id13* = 2'i32
 
 {.push dynlib: sodiumLib, cdecl.}
 proc sodium_init*(): cint {.importc.}
@@ -51,6 +55,9 @@ proc crypto_core_ristretto255_scalar_sub*(z, x, y: ptr byte) {.importc.}
 proc crypto_scalarmult_ristretto255*(q, n, p: ptr byte): cint {.importc.}
 proc crypto_scalarmult_ristretto255_base*(q, n: ptr byte): cint {.importc.}
 proc randombytes_buf*(buf: pointer; size: csize_t) {.importc.}
+proc crypto_pwhash*(output: ptr byte; outlen: culonglong; passwd: cstring;
+                    passwdlen: culonglong; salt: ptr byte; opslimit: culonglong;
+                    memlimit: csize_t; alg: cint): cint {.importc.}
 proc crypto_aead_xchacha20poly1305_ietf_encrypt*(c: ptr byte; clen: ptr culonglong;
     m: ptr byte; mlen: culonglong; ad: ptr byte; adlen: culonglong;
     nsec: ptr byte; npub, k: ptr byte): cint {.importc.}

@@ -252,6 +252,61 @@ block:
   check "old identity: ring key added and saved",
     parseFile(path).hasKey("ringSecret") and loadIdentity(path).ringKeyId == loaded.ringKeyId
 
+# -- backup, recovery code, revocation ---------------------------------------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let code = newRecoveryCode()
+  check "recovery code shape", code.len == 39 and code.count('-') == 7
+  let backup = alice.backupIdentity(code)
+  check "backup holds no secret in clear", "secret" notin backup
+  let back = restoreIdentity(backup, code)
+  check "restored key is the same", back.keyId == alice.keyId and back.ringKeyId == alice.ringKeyId
+  check "restored key signs", verify(alice.keyId, "x", back.sign("x"))
+  check "code typed loosely still works",
+    restoreIdentity(backup, code.toLowerAscii.replace("-", " ").replace("0", "o")).keyId == alice.keyId
+  try:
+    discard restoreIdentity(backup, newRecoveryCode())
+    check "wrong code refused", false
+  except IdentityError:
+    check "wrong code refused", true
+
+  let bob = newIdentity("0000-0002-1694-233X")
+  let carol = newIdentity("0000-0001-5109-3700")
+  var l = newLedger(300, @[alice.keyId, bob.keyId, carol.keyId])
+  l.requireSignatures = true
+  for p in [alice, bob, carol]: l.recordDeclaration(p.declare("2026-11-25"))
+  let r = bob.revoke("2026-11-25", "laptop stolen")
+  check "revocation valid", r.valid
+  var forged = r
+  forged.key = carol.keyId
+  try:
+    l.recordRevocation(forged)
+    check "revocation must be signed by the key", false
+  except LedgerError:
+    check "revocation must be signed by the key", true
+  l.recordRevocation(r)
+  check "key revoked", l.isRevoked(bob.keyId) and not l.isRevoked(carol.keyId)
+  l.importPaper("10.12/genesis", "G12", @["elder"])
+  let p = makePaper("After revocation", @[alice.keyId],
+                    @[Citation(paperId: l.genesisDoi["10.12/genesis"])])
+  l.recordSignoff(alice.signSignoff(p.id))
+  l.submit(p)
+  try:
+    l.addReview(p.id, bob.signReview(p.id, rvAccept))
+    check "revoked key cannot review", false
+  except LedgerError:
+    check "revoked key cannot review", true
+  try:
+    l.recordDeclaration(bob.declare("2026-11-26"))
+    check "revoked key cannot re-declare", false
+  except LedgerError:
+    check "revoked key cannot re-declare", true
+  try:
+    l.recordSignoff(bob.signSignoff(p.id))
+    check "revoked key cannot sign off", false
+  except LedgerError:
+    check "revoked key cannot sign off", true
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

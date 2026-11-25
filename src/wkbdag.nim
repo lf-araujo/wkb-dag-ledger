@@ -131,6 +131,7 @@ type
     requireSignatures*: bool             ## reviews and sign-offs must be signed
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
+    revocations*: Table[string, Revocation]  ## revoked keys: they sign nothing new
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
     drawSize*: int                       ## K, candidates per draw
     drawMin*: int                        ## minimum pool after conflicts
@@ -186,6 +187,20 @@ proc citedBy*(l: Ledger; id: PaperId): seq[PaperId] =
     if p.citations.anyIt(it.paperId == id):
       result.add pid
 
+# -- revoked keys ----------------------------------------------------------------
+proc isRevoked*(l: Ledger; key: string): bool =
+  ## True once the key's revocation is on the ledger.
+  l.revocations.hasKey(key)
+
+proc recordRevocation*(l: var Ledger; r: Revocation) =
+  ## Record a key's revocation (signed by that key). From now on the key
+  ## declares, signs off and reviews nothing, and drops out of rings; what
+  ## it signed before stays on the ledger. Repeating it changes nothing.
+  if not r.valid:
+    raise newException(LedgerError, "invalid revocation for " & r.key)
+  if not l.revocations.hasKey(r.key):
+    l.revocations[r.key] = r
+
 # -- co-author sign-off --------------------------------------------------------
 proc signoffText*(s: SignOff): string =
   ## The exact bytes a sign-off signs.
@@ -203,6 +218,8 @@ proc recordSignoff*(l: var Ledger; s: SignOff) =
   ## is submitted: they name a paper id, not a pending registration.
   if not verify(s.signer, s.signoffText, s.signature):
     raise newException(LedgerError, "sign-off signature does not verify")
+  if l.isRevoked(s.signer):
+    raise newException(LedgerError, "sign-off by a revoked key: " & s.signer)
   if l.requireSignatures and not l.declarations.hasKey(s.signer):
     raise newException(LedgerError, "sign-off key is not declared: " & s.signer)
   var list = l.signoffs.getOrDefault(s.paperId)
@@ -331,11 +348,14 @@ proc hasStake*(l: Ledger; identity: string): bool =
 # -- identities: ORCID declarations, signed reviews ----------------------------
 proc recordDeclaration*(l: var Ledger; d: Declaration) =
   ## Record "this ORCID iD controls this key". The declaration must be
-  ## signed by the key; a key cannot be re-declared for another ORCID iD.
+  ## signed by the key; a key cannot be re-declared for another ORCID iD,
+  ## nor declared once revoked.
   if not d.valid:
     raise newException(LedgerError, "invalid declaration for " & d.orcid)
   if l.declarations.hasKey(d.key) and l.declarations[d.key].orcid != d.orcid:
     raise newException(LedgerError, "key already declared for another ORCID iD")
+  if l.isRevoked(d.key):
+    raise newException(LedgerError, "this key is revoked: " & d.key)
   l.declarations[d.key] = d
 
 proc orcidOf*(l: Ledger; key: string): string =
@@ -416,7 +436,8 @@ proc ringOf*(l: Ledger; reg: Registration; n: int): seq[RingPoint] =
   ## draw order. A candidate without a declared ring key is left out (and
   ## so cannot review anonymously).
   for c in reg.candidates[0 ..< min(n, reg.candidates.len)]:
-    if l.declarations.hasKey(c) and l.declarations[c].ring.len > 0:
+    if l.declarations.hasKey(c) and l.declarations[c].ring.len > 0 and
+       not l.isRevoked(c):
       try: result.add parseRingKey(l.declarations[c].ring)
       except RingError: discard
 
@@ -463,6 +484,8 @@ proc checkRingReview(l: Ledger; reg: Registration; r: Review) =
     raise newException(LedgerError, "ring signature does not verify")
 
 proc checkIdentifiedReview(l: Ledger; reg: Registration; r: Review) =
+  if l.isRevoked(r.reviewerId):
+    raise newException(LedgerError, "review by a revoked key: " & r.reviewerId)
   if l.requireSignatures:
     if not l.declarations.hasKey(r.reviewerId):
       raise newException(LedgerError, "reviewer key is not declared: " & r.reviewerId)
