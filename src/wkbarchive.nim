@@ -261,7 +261,8 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         let j = parseJson(line)
         if j{"t"}.getStr == rkReview and j{"paperId"}.getStr == pid: reviews.add j
       await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
-                                      "reviews": reviews})
+                                      "reviews": reviews,
+                                      "history": a.ledger.histories.getOrDefault(pid)})
     of "lookup":
       let doi = req.queryParam("doi").toLowerAscii
       let dagid = req.queryParam("dagid")

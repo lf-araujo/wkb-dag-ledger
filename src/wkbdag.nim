@@ -157,6 +157,8 @@ type
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
     revocations*: Table[string, Revocation]  ## revoked keys: they sign nothing new
+    histories*: Table[PaperId, string]   ## committed paper -> its review history
+                                         ## (archive address of the document)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
@@ -428,6 +430,23 @@ proc revise*(l: var Ledger; r: Revision) =
   l.pending[i].responses.add r.response
   inc l.pending[i].revision
   l.pending[i].paper = r.paper
+
+proc historyText*(paperId: PaperId; address: string): string =
+  "wkb-dag history\npaper " & paperId & "\ndocument " & address
+
+proc recordHistory*(l: var Ledger; paperId: PaperId; address, signer, signature: string) =
+  ## Append the review history to an accepted paper: a document with the
+  ## reviewers' comments (under their pseudonyms) and the authors' responses
+  ## of every round, published by one of its authors, once.
+  if not l.isCommitted(paperId):
+    raise newException(LedgerError, "history is for accepted papers")
+  if l.histories.hasKey(paperId):
+    raise newException(LedgerError, "this paper already has its history")
+  if signer notin l.papers[paperId].authors:
+    raise newException(LedgerError, "the history comes from one of the authors")
+  if not verify(signer, historyText(paperId, address), signature):
+    raise newException(LedgerError, "history signature does not verify")
+  l.histories[paperId] = address
 
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a

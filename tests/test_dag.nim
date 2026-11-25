@@ -580,6 +580,19 @@ block:
   l.commit(done)
   check "the revision is committed", l.isCommitted(v2.id) and not l.isCommitted(v1.id)
   check "the send-back review is paid once", l.balances["bob@tox"] == bobBefore + 1
+  let hist = "cd".repeat(32)
+  try:
+    l.recordHistory(v2.id, hist, mallory.keyId, mallory.sign(historyText(v2.id, hist)))
+    check "only an author publishes the history", false
+  except LedgerError:
+    check "only an author publishes the history", true
+  l.recordHistory(v2.id, hist, alice.keyId, alice.sign(historyText(v2.id, hist)))
+  check "history appended to the accepted paper", l.histories[v2.id] == hist
+  try:
+    l.recordHistory(v2.id, hist, alice.keyId, alice.sign(historyText(v2.id, hist)))
+    check "history only once", false
+  except LedgerError:
+    check "history only once", true
 
 if fails > 0:
   echo $fails, " FAILURES"

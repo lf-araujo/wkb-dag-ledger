@@ -25,8 +25,9 @@ const
   rkExtend* = "dag-extend"
   rkRevocation* = "dag-revocation"
   rkRevision* = "dag-revision"
+  rkHistory* = "dag-history"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
-                  rkPaper, rkReview, rkExtend, rkRevocation, rkRevision]
+                  rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -85,6 +86,11 @@ proc extendRecord*(paperId: PaperId): JsonNode =
 proc revisionRecord*(r: Revision): JsonNode =
   %*{"t": rkRevision, "old": r.old, "paper": paperRecord(r.paper),
      "response": r.response, "signer": r.signer, "signature": r.signature}
+
+proc historyRecord*(id: Identity; paperId: PaperId; address: string): JsonNode =
+  ## The review history of an accepted paper, signed by an author.
+  %*{"t": rkHistory, "paperId": paperId, "document": address, "signer": id.keyId,
+     "signature": id.sign(historyText(paperId, address))}
 
 proc revocationRecord*(r: Revocation): JsonNode =
   %*{"t": rkRevocation, "key": r.key, "issued": r.issued, "reason": r.reason,
@@ -207,6 +213,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkHistory:
+    let pid = j.str("paperId")
+    l.recordHistory(pid, j.str("document"), j.str("signer"), j.str("signature"))
+    "history of " & pid
   of rkRevocation:
     let r = revocationOf(j)
     l.recordRevocation(r)
