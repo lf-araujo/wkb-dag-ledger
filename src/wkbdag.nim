@@ -43,6 +43,8 @@ const
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   reviewPoolId* = "pool:reviews"       ## where anonymous reviewers' pay goes,
                                        ## until it can be paid unlinkably
+  commonPoolId* = "pool:common"        ## shares nobody can claim (authors of
+                                       ## imported works without an ORCID iD)
 
 type
   PaperId* = string            ## SHA-1 hex digest (upgrade target: SHA-256)
@@ -51,8 +53,14 @@ type
     paperId*: PaperId         ## the cited paper (must already be committed)
     doi*: string              ## the DOI (for external lookup / genesis)
 
+  Reference* = object
+    ## A work cited that is not (yet) a DAG paper: by DOI, or as text when
+    ## it has none. Becomes an edge once a paper with that DOI is imported.
+    doi*: string
+    text*: string
+
   Paper* = object
-    id*: PaperId              ## hash of title + authors + citations
+    id*: PaperId              ## hash of title + authors + citations + references
     title*: string
     authors*: seq[string]     ## identities: key ids, or names for unsigned ledgers
     citations*: seq[Citation]
@@ -60,6 +68,9 @@ type
     content*: string          ## hash of the manuscript text ("" for imports)
     blob*: string             ## archive address (BLAKE2b-256) of the copy
                               ## reviewers get, a .docx; not part of the id
+    references*: seq[Reference]  ## every other work cited (part of the id)
+    imported*: bool           ## imported by DOI, not reviewed on the DAG
+    authorOrcids*: seq[string]   ## imported: each author's ORCID iD or ""
 
   SignOff* = object
     ## A co-author's consent: "I am an author of this paper, as it stands".
@@ -132,13 +143,16 @@ type
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
     revocations*: Table[string, Revocation]  ## revoked keys: they sign nothing new
+    held*: Table[string, int]            ## coins held for ORCID iDs of imported
+                                         ## works' authors, until they declare a key
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
     drawSize*: int                       ## K, candidates per draw
     drawMin*: int                        ## minimum pool after conflicts
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
-                citations: seq[Citation]; content = ""): PaperId =
+                citations: seq[Citation]; content = "";
+                references: seq[Reference] = @[]): PaperId =
   ## A deterministic, self-certifying ID: the same content always hashes
   ## to the same ID, so peers independently verify identity. The content
   ## hash enters only when present, so papers without one keep their IDs.
@@ -146,6 +160,9 @@ proc paperHash*(title: string; authors: seq[string];
   for a in authors: text.add a & "\n"
   for c in citations: text.add c.paperId & "\n"
   if content.len > 0: text.add "content " & content & "\n"
+  for r in references:
+    text.add(if r.doi.len > 0: "ref doi:" & r.doi.toLowerAscii else: "ref text:" & r.text)
+    text.add "\n"
   $secureHash(text)
 
 proc contentHash*(manuscript: string): string =
@@ -154,24 +171,45 @@ proc contentHash*(manuscript: string): string =
 
 proc makePaper*(title: string; authors: seq[string];
                 citations: seq[Citation];
-                fee = defaultFee; content = ""): Paper =
+                fee = defaultFee; content = "";
+                references: seq[Reference] = @[]): Paper =
   ## Build a Paper with its self-certifying ID (the hash covers title +
   ## authors + citations + content hash, so the same content always yields
   ## the same node).
-  Paper(id: paperHash(title, authors, citations, content),
+  Paper(id: paperHash(title, authors, citations, content, references),
         title: title, authors: authors, citations: citations, fee: fee,
-        content: content)
+        content: content, references: references)
 
 # -- validation ---------------------------------------------------------------
+proc edgesOf*(l: Ledger; p: Paper): seq[PaperId] =
+  ## The DAG papers `p` cites: its citations, and its references whose DOI
+  ## is on the DAG now (a reference turns into an edge once imported).
+  for c in p.citations:
+    if c.paperId notin result: result.add c.paperId
+  for r in p.references:
+    if r.doi.len > 0:
+      let pid = l.genesisDoi.getOrDefault(r.doi.toLowerAscii)
+      if pid.len > 0 and pid notin result: result.add pid
+
+proc hasReviewedPaper*(l: Ledger): bool =
+  ## True once a paper has gone through review (imports do not count).
+  for _, p in l.papers:
+    if not p.imported: return true
+
 proc validate*(l: Ledger; p: Paper): string =
   ## Check a paper against the DAG. Returns "" if valid, else an error.
   if p.title.len == 0: return "empty title"
   if p.authors.len == 0: return "no authors"
-  if p.citations.len == 0: return "no citations (a paper must cite something)"
+  if p.citations.len == 0 and p.references.len == 0:
+    return "no references (a paper must cite something)"
   if l.papers.hasKey(p.id): return "paper already registered"
   for c in p.citations:
     if not l.papers.hasKey(c.paperId):
       return "cites unregistered paper: " & c.paperId
+  # at least one citation of a paper reviewed on the DAG; the first paper
+  # (the inaugural whitepaper) is the only one exempt
+  if l.hasReviewedPaper and not l.edgesOf(p).anyIt(not l.papers[it].imported):
+    return "cites no paper reviewed on the DAG (at least one is required)"
   for a in p.authors:
     if not l.balances.hasKey(a):
       return "author has no identity on the ledger: " & a
@@ -184,7 +222,7 @@ proc isCommitted*(l: Ledger; id: PaperId): bool = l.papers.hasKey(id)
 proc citedBy*(l: Ledger; id: PaperId): seq[PaperId] =
   ## Papers that cite this one (the reverse edges -- the "impact" set).
   for pid, p in l.papers:
-    if p.citations.anyIt(it.paperId == id):
+    if id in l.edgesOf(p):
       result.add pid
 
 # -- revoked keys ----------------------------------------------------------------
@@ -357,6 +395,10 @@ proc recordDeclaration*(l: var Ledger; d: Declaration) =
   if l.isRevoked(d.key):
     raise newException(LedgerError, "this key is revoked: " & d.key)
   l.declarations[d.key] = d
+  # coins held for this ORCID iD (cited as an author of imported works)
+  if l.held.getOrDefault(d.orcid, 0) > 0:
+    l.balances[d.key] = l.balances.getOrDefault(d.key, 0) + l.held[d.orcid]
+    l.held.del d.orcid
 
 proc orcidOf*(l: Ledger; key: string): string =
   ## The ORCID iD a key is declared for, or "".
@@ -546,12 +588,32 @@ proc commit*(l: var Ledger; reg: var Registration) =
   #                reviewerShare% to the reviewers
   let citedPortion = p.fee * (100 - reviewerShare) div 100
   let reviewPortion = p.fee - citedPortion
-  if p.citations.len > 0 and citedPortion > 0:
-    let share = citedPortion div p.citations.len
-    for c in p.citations:
-      let cited = l.papers[c.paperId]
-      for a in cited.authors:
-        l.balances[a] = l.balances.getOrDefault(a, 0) + share
+  let edges = l.edgesOf(p)
+  if edges.len > 0 and citedPortion > 0:
+    # each cited paper's share is split between its authors; an imported
+    # work's author is paid through their ORCID iD (held until it declares
+    # a key), or into the common pool without one
+    let share = citedPortion div edges.len
+    for pid in edges:
+      let cited = l.papers[pid]
+      let each = share div max(1, cited.authors.len)
+      let rest = share - each * cited.authors.len
+      if rest > 0:
+        l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + rest
+      for i, a in cited.authors:
+        if not cited.imported:
+          l.balances[a] = l.balances.getOrDefault(a, 0) + each
+          continue
+        let orcid = if i < cited.authorOrcids.len: cited.authorOrcids[i] else: ""
+        var key = ""
+        for k in l.keysOf(orcid):
+          if not l.isRevoked(k): key = k
+        if orcid.len == 0:
+          l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + each
+        elif key.len > 0:
+          l.balances[key] = l.balances.getOrDefault(key, 0) + each
+        else:
+          l.held[orcid] = l.held.getOrDefault(orcid, 0) + each
   # reward every completed review, whatever the verdict
   var reviewers: seq[string]
   for r in reg.reviews:
@@ -591,14 +653,20 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
       result.balances[id] = share
 
 proc importPaper*(l: var Ledger; doi: string; title: string;
-                  authors: seq[string]) =
+                  authors: seq[string]; orcids: seq[string] = @[]) =
   ## Import a traditional paper into the DAG by DOI. Creates a committed
-  ## node with no citations (it predates the DAG). The DOI → ID mapping
-  ## goes into the genesis registry so .bib entries with this DOI resolve.
-  let p = makePaper(title, authors, @[], fee = 0)
+  ## node with no citations (it predates the DAG), marked imported: it is
+  ## an edge for the papers citing it, but not a reviewed paper. The DOI
+  ## is part of its id (two works with one title stay apart). `orcids`,
+  ## parallel to `authors`, is where their share of citing fees is held.
+  ## The DOI -> ID mapping goes into the genesis registry.
+  let key = doi.toLowerAscii
+  var p = makePaper(title, authors, @[], fee = 0, content = "doi:" & key)
+  p.imported = true
+  p.authorOrcids = orcids
   l.papers[p.id] = p
   l.order.add p.id
-  l.genesisDoi[doi] = p.id
+  l.genesisDoi[key] = p.id
 
 proc suggestReviewers*(l: Ledger; p: Paper): seq[tuple[id: string, score: int]] =
   ## Rank potential reviewers by citation-graph proximity:
@@ -765,8 +833,8 @@ proc citationsFromBib*(l: Ledger; bib: BibFile): seq[Citation] =
         result.add Citation(paperId: dagid, doi: e.bibDoi())
     else:
       let doi = e.bibDoi()
-      if doi.len > 0 and l.genesisDoi.hasKey(doi):
-        result.add Citation(paperId: l.genesisDoi[doi], doi: doi)
+      if doi.len > 0 and l.genesisDoi.hasKey(doi.toLowerAscii):
+        result.add Citation(paperId: l.genesisDoi[doi.toLowerAscii], doi: doi)
 
 proc submitFromBib*(l: var Ledger; title: string; authors: seq[string];
                     bib: BibFile; fee = defaultFee): Paper =

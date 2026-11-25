@@ -110,11 +110,13 @@ block:
 
   # commit: alice pays, the foundational paper's author earns
   let aliceBefore = l.balances["alice@tox"]
-  let elderBefore = l.balances.getOrDefault("elder@tox", 0)
+  let poolBefore = l.balances.getOrDefault(commonPoolId, 0)
   l.commit(reg)
   check "committed", l.isCommitted(p1.id)
   check "alice paid", l.balances["alice@tox"] == aliceBefore - 10
-  check "elder earned", l.balances["elder@tox"] == elderBefore + 7
+  # elder, an imported work's author without an ORCID iD: the common pool
+  check "imported author without ORCID: share to the pool",
+    l.balances.getOrDefault(commonPoolId, 0) == poolBefore + 7
 
   # generate the BibTeX entry for alice's paper (with its dagid)
   let bibOut = l.bibEntryFor(p1)
@@ -187,7 +189,7 @@ block:
 # -- reviewer reward: the fee splits between cited authors and reviewers ----
 block:
   var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
-  l.importPaper("10.1/genesis", "Genesis Paper", @["elder@tox"])
+  l.importPaper("10.1/genesis", "Genesis Paper", @["elder@tox"], @["0000-0002-1825-0097"])
   let p1 = makePaper("Test Paper", @["alice@tox"],
                      @[Citation(paperId: l.genesisDoi["10.1/genesis"],
                                 doi: "10.1/genesis")])
@@ -197,13 +199,16 @@ block:
   var reg = l.pending[0]
   let aliceBefore = l.balances["alice@tox"]
   let bobBefore = l.balances["bob@tox"]
-  let elderBefore = l.balances.getOrDefault("elder@tox", 0)
   l.commit(reg)
   # fee = 10; citedPortion = 7 (70%), reviewPortion = 3 (30%)
-  # elder gets 7 (the only cited author)
+  # elder's 7 is held for elder's ORCID iD until it declares a key
   # bob, carol, dave each get 1 (3 split among 3 reviewers)
   check "alice paid full fee", l.balances["alice@tox"] == aliceBefore - 10
-  check "elder earned cited portion", l.balances["elder@tox"] == elderBefore + 7
+  check "cited share held for the ORCID iD", l.held.getOrDefault("0000-0002-1825-0097") == 7
+  let elder = newIdentity("0000-0002-1825-0097")
+  l.recordDeclaration(elder.declare("2026-11-25"))
+  check "held share paid on declaration", l.balances.getOrDefault(elder.keyId) == 7 and
+    not l.held.hasKey("0000-0002-1825-0097")
   check "bob earned reviewer reward", l.balances["bob@tox"] == bobBefore + 1
 
 # -- stake: a faucet balance is not stake (the Sybil hole) ---------------------
@@ -364,9 +369,11 @@ block:
     l.addReview(p1.id, Review(paperId: p1.id, reviewerId: r, verdict: rvAccept))
   var reg = l.pending[0]
   l.commit(reg)
-  # bob's paper also cites genesis (co-citation with alice's)
+  # bob's paper also cites genesis (co-citation with alice's), and p1: after
+  # the first reviewed paper every paper must cite a reviewed one
   let p2 = makePaper("P2", @["bob@tox"],
-                     @[Citation(paperId: l.genesisDoi["10.1/genesis"])])
+                     @[Citation(paperId: l.genesisDoi["10.1/genesis"]),
+                       Citation(paperId: p1.id)])
   l.submit(p2)
   for r in ["alice@tox", "carol@tox", "dave@tox"]:
     l.addReview(p2.id, Review(paperId: p2.id, reviewerId: r, verdict: rvAccept))
@@ -423,7 +430,7 @@ block:
   l.papers[joint.id] = joint
   l.order.add joint.id
 
-  let p = makePaper("Ruled", @["m1@tox"], cites)
+  let p = makePaper("Ruled", @["m1@tox"], cites & @[Citation(paperId: joint.id)])
   l.submit(p)
   let reg = l.pending[0]
   check "draw takes K candidates", reg.candidates.len == 4
@@ -432,7 +439,7 @@ block:
   check "draw is reproducible", l.verifyDraw(reg)
   check "same paper, same draw",
     l.drawOrder(p, p.id, reg.height)[0 ..< 4] == reg.candidates
-  let q = makePaper("Ruled, other", @["m1@tox"], cites)
+  let q = makePaper("Ruled, other", @["m1@tox"], cites & @[Citation(paperId: joint.id)])
   check "another paper, another order",
     l.drawOrder(q, q.id, reg.height) != l.drawOrder(p, p.id, reg.height)
 
@@ -469,6 +476,56 @@ block:
     check "no reviews while waiting", false
   except LedgerError:
     check "no reviews while waiting", true
+
+# -- references, imports on demand, the reviewed-citation rule ---------------------
+block:
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
+  let refs = @[Reference(doi: "10.5555/Example.1"), Reference(text: "Smith (2019) A Book")]
+  let white = makePaper("Whitepaper", @["alice@tox"], @[], references = refs)
+  check "references are part of the id",
+    white.id != makePaper("Whitepaper", @["alice@tox"], @[]).id
+  check "DOI case does not change the id",
+    white.id == makePaper("Whitepaper", @["alice@tox"], @[],
+                          references = @[Reference(doi: "10.5555/example.1"), refs[1]]).id
+  l.submit(white)                         # inaugural: nothing reviewed yet
+  check "the inaugural paper needs no reviewed citation", l.pending.len == 1
+  for r in ["bob@tox", "carol@tox", "dave@tox"]:
+    l.addReview(white.id, Review(paperId: white.id, reviewerId: r, verdict: rvAccept))
+  var reg = l.pending[0]
+  check "no edges before the import", l.edgesOf(white).len == 0
+  l.commit(reg)
+  l.importPaper("10.5555/example.1", "Example", @["Ann Author", "Ben Author", "Cy Author"],
+                @["0000-0002-1694-233X", "", ""])
+  check "an import turns the reference into an edge", l.edgesOf(white).len == 1
+  check "cited-by follows references", white.id in l.citedBy(l.genesisDoi["10.5555/example.1"])
+
+  let onlyImported = makePaper("Second", @["bob@tox"], @[],
+                               references = @[Reference(doi: "10.5555/example.1")])
+  try:
+    l.submit(onlyImported)
+    check "after the inaugural paper, a reviewed citation is required", false
+  except LedgerError:
+    check "after the inaugural paper, a reviewed citation is required", true
+
+  let second = makePaper("Second", @["bob@tox"], @[Citation(paperId: white.id)],
+                         references = @[Reference(doi: "10.5555/example.1")])
+  l.submit(second)
+  for r in ["alice@tox", "carol@tox", "dave@tox"]:
+    l.addReview(second.id, Review(paperId: second.id, reviewerId: r, verdict: rvAccept))
+  reg = l.pending[0]
+  let supply = block:
+    var t = 0
+    for _, v in l.balances: t += v
+    for _, v in l.held: t += v
+    t
+  l.commit(reg)
+  let after = block:
+    var t = 0
+    for _, v in l.balances: t += v
+    for _, v in l.held: t += v
+    t
+  check "a three-author cited work creates no coins", after <= supply
+  check "share held for the one ORCID iD", l.held.getOrDefault("0000-0002-1694-233X") > 0
 
 if fails > 0:
   echo $fails, " FAILURES"

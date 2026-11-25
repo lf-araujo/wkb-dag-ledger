@@ -234,6 +234,38 @@ How the code draws (=src/wkbdag.nim=, "reviewer assignment by rule"):
 - Until ring signatures exist, a review names its reviewer and the
   ledger checks they are a candidate.
 
+*** References: every one recorded, works imported on demand
+A paper records /all/ its references, not only those already on the DAG:
+- *Citations* name DAG papers by id (=dag:<id>=): edges now.
+- *References* name everything else: by DOI, or as text when there is no
+  DOI (books, reports, URLs). They are part of the paper id like the rest.
+  A reference whose DOI is on the DAG counts as an edge; one that is not
+  stays a reference until the work is imported, and becomes an edge then.
+
+*On-demand import.* When an archive takes a paper, it imports each cited
+DOI that is not yet on the DAG, with metadata it fetches itself from
+Crossref (title, authors, their ORCID iDs where the publisher gives them),
+not from the submitter. The import records go into the log before the
+paper, so every peer replaying the log gets the same ledger. A DOI Crossref
+does not know stays an external reference.
+
+*Fees for imported works.* An imported work's authors are names, not keys.
+Their share is held for each author's ORCID iD and paid to the key that
+ORCID iD declares, as soon as it declares one (Cartouche or wkbenchless);
+an author without an ORCID iD on the record leaves their share in the
+common pool. Joining is then worth something to every cited researcher.
+(The fee of a cited paper is split between its authors; before, each got
+the whole share, which created coins.)
+
+*At least one reviewed citation.* A paper must cite at least one paper
+that went through review on the DAG -- imported works do not count. The
+first paper is the exception: the inaugural whitepaper, submitted when no
+reviewed paper exists yet, which everything after can cite.
+
+*Where Cartouche finds references:* the citation fields Zotero and
+Mendeley keep in the .docx (CSL JSON, with the DOI), falling back to DOIs
+and =dag:= ids in the text; wkbenchless takes them from the =.bib=.
+
 *** A minimal ledger on each machine
 The full ledger will become enormous: every descriptor, citation edge,
 review, declaration and endorsement across the whole network. A reviewer's
@@ -768,7 +800,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [15/24]
+* Tasks: workflow alignment [15/25]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
@@ -783,6 +815,7 @@ results follow from the code and data/. That is §4.
 - [X] Co-author review rounds through the archives' mailbox (=src/wkbmail.nim=): =request-review= sends each co-author with a declared key the Word copy and the org text of this version, a new round each time; every message is signed by its sender and sealed to its recipient. =dag-mail= saves replies next to the manuscript (=<name>.r<round>.<ORCID>.docx/.org=, to merge with otd-import) and requests in =<data dir>/wkb-dag/inbox/=; =review-reply [--signoff]= answers from the editor; Cartouche takes requests into its top pile and sends returned ones back. A sign-off names the version that was sent. Envelope tests written, not yet run
 - [X] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw (=dag-extend=); =dag-candidates= verifies it. =dag-init --rule [--draw=K/min]=; trust floor and liveness still to add to the pool. Tests written, not yet run
 - [X] Sign-off to submission in Cartouche: a round fixes the DAG paper it would submit as (citations from DOIs and dag ids in the text via the archives' =/lookup=), co-authors sign off that id, and Cartouche submits once all have (own sign-off, faucet identities, Word copy for reviewers, paper record)
+- [-] References: all of them in the paper (DAG citations by id, others by DOI or as text), on-demand import from Crossref by the archive, fees for imported works held for their authors' ORCID iDs, at least one reviewed citation (the inaugural paper exempt); Cartouche reads Zotero/Mendeley fields. Engine and Cartouche done, editor (=.bib= references) to follow
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
 - [X] Anonymous reviews: linkable ring signatures (bLSAG over ristretto255, =src/wkbring.nim=) over the candidates' ring keys; the declaration carries each person's ring key; the link tag is scoped to the draw seed, so one review per candidate per paper and the same tag across revisions, unlinkable across papers; =dag-review= on a =--rule= ledger signs this way. Tests written, not yet run
 - [X] Reviewer rewards: every completed review is paid (any verdict but abstain), not only acceptances

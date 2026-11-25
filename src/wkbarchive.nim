@@ -16,6 +16,11 @@
 ##    (co-author rounds). The archive cannot read them; they expire after
 ##    `--ttl-days`, and the recipient can delete them with a signature.
 ##
+## When it takes a paper, it first imports every DOI the paper references
+## that is not on the DAG yet, with metadata it fetches from Crossref itself
+## (title, authors, ORCID iDs): the import records go into the log before
+## the paper, so a replay gives the same ledger. Build with -d:ssl.
+##
 ## It also answers the candidacy query: which pending papers is this key
 ## a reviewer candidate for, with the seed and ring a light peer needs to
 ## sign its review anonymously.
@@ -145,6 +150,55 @@ proc pruneMailbox(a: Archive) =
       if k == pcFile and getTime() - getLastModificationTime(f) > a.ttl:
         removeFile(f)
 
+# -- on-demand import from Crossref ----------------------------------------------
+
+const crossrefTimeoutMs = 15_000
+
+proc crossrefRecord(doi: string): Future[JsonNode] {.async.} =
+  ## The import record for a DOI from Crossref's metadata, or nil.
+  let client = newAsyncHttpClient(userAgent = "wkb-dag-archive/0.1")
+  try:
+    let fut = client.getContent("https://api.crossref.org/works/" & doi)
+    if not await fut.withTimeout(crossrefTimeoutMs): return nil
+    let msg = parseJson(fut.read)["message"]
+    let titles = msg{"title"}.getElems
+    if titles.len == 0: return nil
+    var authors, orcids: seq[string]
+    for a in msg{"author"}.getElems:
+      let name = (a{"given"}.getStr & " " & a{"family"}.getStr).strip
+      authors.add(if name.len > 0: name else: a{"name"}.getStr)
+      var orcid = a{"ORCID"}.getStr
+      let slash = orcid.rfind('/')
+      if slash >= 0: orcid = orcid[slash + 1 .. ^1]
+      orcids.add orcid
+    if authors.len == 0: (authors.add "unknown"; orcids.add "")
+    return importRecord(doi.toLowerAscii, titles[0].getStr, authors, orcids)
+  except CatchableError:
+    return nil
+  finally:
+    client.close()
+
+proc importReferences(a: Archive; paper: JsonNode) {.async.} =
+  ## Import the paper's DOIs that are not on the DAG yet (in parallel).
+  var dois: seq[string]
+  for r in paper{"references"}.getElems:
+    let doi = r{"doi"}.getStr.toLowerAscii
+    if doi.len > 0 and doi notin dois and not a.ledger.genesisDoi.hasKey(doi):
+      dois.add doi
+  if dois.len == 0: return
+  var futs: seq[Future[JsonNode]]
+  for doi in dois: futs.add crossrefRecord(doi)
+  let records = await all(futs)
+  var n = 0
+  for rec in records:
+    if rec.isNil: continue
+    try:
+      discard a.append(rec)
+      inc n
+    except LedgerError:
+      discard                      # imported meanwhile
+  note "imported " & $n & "/" & $dois.len & " cited DOIs from Crossref"
+
 # -- handlers ------------------------------------------------------------------
 
 proc candidacies(a: Archive; key: string): JsonNode =
@@ -167,7 +221,8 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
     case parts[0]
     of "state":
       await req.jsonReply(Http200, %*{"height": a.log.len, "root": a.root,
-        "papers": a.ledger.papers.len, "pending": a.ledger.pending.len})
+        "papers": a.ledger.papers.len, "pending": a.ledger.pending.len,
+        "reviewed": a.ledger.hasReviewedPaper})
     of "records":
       if req.reqMethod == HttpGet:
         let sinceText = req.queryParam("since")
@@ -182,14 +237,17 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
           await req.errorReply(Http403, "this archive mirrors " & a.follow &
                                "; post records there")
           return
-        let what = a.append(parseJson(req.body))
+        let record = parseJson(req.body)
+        if record{"t"}.getStr == rkPaper:
+          await a.importReferences(record)
+        let what = a.append(record)
         note what
         await req.jsonReply(Http200, %*{"index": a.log.len - 1, "root": a.root,
                                         "result": what})
       else:
         await req.errorReply(Http405, "GET or POST")
     of "lookup":
-      let doi = req.queryParam("doi")
+      let doi = req.queryParam("doi").toLowerAscii
       let dagid = req.queryParam("dagid")
       var pid = ""
       if doi.len > 0 and a.ledger.genesisDoi.hasKey(doi): pid = a.ledger.genesisDoi[doi]
@@ -200,7 +258,8 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
             if c.doi == doi and a.ledger.isCommitted(c.paperId): pid = c.paperId
       if pid.len == 0:
         await req.errorReply(Http404, "not on the DAG"); return
-      await req.jsonReply(Http200, %*{"paperId": pid, "doi": doi})
+      await req.jsonReply(Http200, %*{"paperId": pid, "doi": doi,
+                                      "reviewed": not a.ledger.papers[pid].imported})
     of "keys":
       let orcid = req.queryParam("orcid")
       var keys: seq[string]

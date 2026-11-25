@@ -350,8 +350,8 @@ proc resolveCitations*(l: Ledger; citeKeys: seq[string]): seq[Citation] =
       let pid = key[4 ..^ 1].strip
       if l.isCommitted(pid):
         result.add Citation(paperId: pid)
-    elif l.genesisDoi.hasKey(key):
-      result.add Citation(paperId: l.genesisDoi[key], doi: key)
+    elif l.genesisDoi.hasKey(key.toLowerAscii):
+      result.add Citation(paperId: l.genesisDoi[key.toLowerAscii], doi: key)
     else:
       # try title match against committed papers
       for pid, p in l.papers:
@@ -531,7 +531,7 @@ proc extend*(app: var App) =
       if args.len < 2: return "usage: dag-import <doi> <title>"
       let authors = if body.len > 0: body.splitLines().filterIt(it.len > 0) else: @["imported"]
       let title = args[1 .. ^1].join(" ")
-      if ledger.genesisDoi.hasKey(args[0]): return "dag: already imported: " & args[0]
+      if ledger.genesisDoi.hasKey(args[0].toLowerAscii): return "dag: already imported: " & args[0]
       ledger.importPaper(args[0], title, authors)
       a.msg = "dag: imported '" & title & "' (DOI: " & args[0] & ")" &
               toArchives(importRecord(args[0], title, authors))

@@ -55,8 +55,9 @@ proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
      "ring": d.ring, "sig": d.sig}
 
-proc importRecord*(doi, title: string; authors: seq[string]): JsonNode =
-  %*{"t": rkImport, "doi": doi, "title": title, "authors": authors}
+proc importRecord*(doi, title: string; authors: seq[string];
+                   orcids: seq[string] = @[]): JsonNode =
+  %*{"t": rkImport, "doi": doi, "title": title, "authors": authors, "orcids": orcids}
 
 proc faucetRecord*(toId: string): JsonNode =
   %*{"t": rkFaucet, "to": toId}
@@ -68,6 +69,7 @@ proc signoffRecord*(s: SignOff): JsonNode =
 proc paperRecord*(p: Paper; extensions = 0): JsonNode =
   %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
      "content": p.content, "blob": p.blob, "extensions": extensions,
+     "references": p.references.mapIt(%*{"doi": it.doi, "text": it.text}),
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
 
 proc reviewRecord*(r: Review): JsonNode =
@@ -116,8 +118,11 @@ proc paperOf*(j: JsonNode): Paper =
     raise newException(LedgerError, "record lacks 'citations'")
   for c in j["citations"]:
     citations.add Citation(paperId: c.str("paperId"), doi: c{"doi"}.getStr)
+  var references: seq[Reference]
+  for r in j{"references"}.getElems:
+    references.add Reference(doi: r{"doi"}.getStr, text: r{"text"}.getStr)
   result = makePaper(j.str("title"), j.strs("authors"), citations,
-                     content = j{"content"}.getStr)
+                     content = j{"content"}.getStr, references = references)
   if j{"id"}.getStr.len > 0 and j["id"].getStr != result.id:
     raise newException(LedgerError, "paper id does not match its content")
   result.blob = j{"blob"}.getStr
@@ -168,9 +173,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     "declaration " & d.orcid
   of rkImport:
     let doi = j.str("doi")
-    if l.genesisDoi.hasKey(doi):
+    if l.genesisDoi.hasKey(doi.toLowerAscii):
       raise newException(LedgerError, "already imported: " & doi)
-    l.importPaper(doi, j.str("title"), j.strs("authors"))
+    l.importPaper(doi, j.str("title"), j.strs("authors"),
+                  j{"orcids"}.getElems.mapIt(it.getStr))
     "import " & doi
   of rkFaucet:
     let to = j.str("to")
