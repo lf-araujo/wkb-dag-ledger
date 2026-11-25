@@ -25,7 +25,9 @@
 ##     from the traditional publishing system.
 ##   - With `byRule`, reviewers are not volunteers: each submission draws
 ##     a candidate set from the eligible pool, minus conflicts, seeded by
-##     the paper hash, and only candidates may review it.
+##     the paper hash, and only candidates may review it. A review can be
+##     ring-signed over the candidates' ring keys: it proves it came from a
+##     candidate, one per candidate, without saying which (`wkbring`).
 
 import std/[tables, strutils, sequtils, algorithm]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
@@ -39,6 +41,8 @@ const
   faucetAmount* = 5           ## coins given to a new identity (once)
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
+  reviewPoolId* = "pool:reviews"       ## where anonymous reviewers' pay goes,
+                                       ## until it can be paid unlinkably
 
 type
   PaperId* = string            ## SHA-1 hex digest (upgrade target: SHA-256)
@@ -70,7 +74,10 @@ type
     reviewerId*: string       ## reviewer's identity (a key id once signed)
     verdict*: ReviewVerdict
     comment*: string
-    signature*: string        ## hex, by reviewerId over `reviewText`
+    signature*: string        ## hex, by reviewerId over `reviewText`; for a
+                              ## ring review, the encoded ring signature
+    ringSize*: int            ## 0: identified review; n: ring-signed over the
+                              ## first n candidates (reviewerId = its link tag)
 
   Registration* = object
     paper*: Paper
@@ -358,10 +365,64 @@ proc signReview*(id: Identity; paperId: PaperId; verdict: ReviewVerdict;
                   comment: comment)
   result.signature = id.sign(result.reviewText)
 
-proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
-  ## Record a review on a pending paper. Raises LedgerError if the reviewer
-  ## has no stake, reviews their own paper, or has already reviewed it; with
-  ## `requireSignatures`, also if it is not signed by a declared key.
+proc ringReviewText*(r: Review): string =
+  ## The exact bytes a ring review signs (no reviewer: the tag is the
+  ## pseudonym, and comes out of the signature).
+  "wkb-dag ring review\npaper " & r.paperId & "\nverdict " & $r.verdict &
+    "\nring " & $r.ringSize & "\ncomment " & r.comment
+
+proc ringOf*(l: Ledger; reg: Registration; n: int): seq[Point] =
+  ## The ring for the first `n` candidates: their declared ring keys, in
+  ## draw order. A candidate without a declared ring key is left out (and
+  ## so cannot review anonymously).
+  for c in reg.candidates[0 ..< min(n, reg.candidates.len)]:
+    if l.declarations.hasKey(c) and l.declarations[c].ring.len > 0:
+      try: result.add parseRingKey(l.declarations[c].ring)
+      except RingError: discard
+
+proc findPending(l: Ledger; paperId: PaperId): int =
+  for i, reg in l.pending:
+    if reg.paper.id == paperId: return i
+  -1
+
+proc signRingReview*(l: Ledger; id: Identity; paperId: PaperId;
+                     verdict: ReviewVerdict; comment = ""): Review =
+  ## An anonymous review: signed as one of the paper's current candidates.
+  ## The reviewer id is the link tag, the same for every review this key
+  ## makes of this paper (and of its revisions), unlinkable elsewhere.
+  let i = l.findPending(paperId)
+  if i < 0: raise newException(LedgerError, "no pending registration for " & paperId)
+  let reg = l.pending[i]
+  if reg.candidates.len == 0:
+    raise newException(LedgerError, "not drawn yet: the pool is too small")
+  result = Review(paperId: paperId, verdict: verdict, comment: comment,
+                  ringSize: reg.candidates.len)
+  let ring = l.ringOf(reg, result.ringSize)
+  try:
+    let sig = id.ringSign(ring, reg.seed, result.ringReviewText)
+    result.reviewerId = sig.tagId
+    result.signature = sig.encode
+  except IdentityError as e:
+    raise newException(LedgerError,
+      "cannot sign anonymously (" & e.msg & "): are you a candidate, with a declared ring key?")
+
+proc checkRingReview(l: Ledger; reg: Registration; r: Review) =
+  ## Raises LedgerError unless `r` is ring-signed by one of the first
+  ## `r.ringSize` candidates (an extension only appends candidates, so a
+  ## review signed before one still verifies).
+  if not l.byRule:
+    raise newException(LedgerError, "ring reviews need reviewers drawn by rule")
+  if r.ringSize > reg.candidates.len:
+    raise newException(LedgerError, "ring larger than the candidate set")
+  let sig =
+    try: decodeRingSignature(r.signature)
+    except RingError: raise newException(LedgerError, "malformed ring signature")
+  if r.reviewerId != sig.tagId:
+    raise newException(LedgerError, "reviewer is not the signature's link tag")
+  if not ringVerify(l.ringOf(reg, r.ringSize), reg.seed, r.ringReviewText, sig):
+    raise newException(LedgerError, "ring signature does not verify")
+
+proc checkIdentifiedReview(l: Ledger; reg: Registration; r: Review) =
   if l.requireSignatures:
     if not l.declarations.hasKey(r.reviewerId):
       raise newException(LedgerError, "reviewer key is not declared: " & r.reviewerId)
@@ -370,21 +431,28 @@ proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
   if not l.hasStake(r.reviewerId):
     raise newException(LedgerError,
       "reviewer has no stake (no committed papers, no balance): " & r.reviewerId)
-  # a reviewer cannot review their own paper
-  for i in 0 ..< l.pending.len:
-    if l.pending[i].paper.id == paperId:
-      if r.reviewerId in l.pending[i].paper.authors:
-        raise newException(LedgerError, "cannot review your own paper")
-      if l.byRule and r.reviewerId notin l.pending[i].candidates:
-        raise newException(LedgerError,
-          if l.pending[i].candidates.len == 0: "not drawn yet: the pool is too small"
-          else: "not a candidate for this paper: " & r.reviewerId)
-      for existing in l.pending[i].reviews:
-        if existing.reviewerId == r.reviewerId:
-          raise newException(LedgerError, "duplicate review from " & r.reviewerId)
-      l.pending[i].reviews.add r
-      return
-  raise newException(LedgerError, "no pending registration for " & paperId)
+  if r.reviewerId in reg.paper.authors:
+    raise newException(LedgerError, "cannot review your own paper")
+  if l.byRule and r.reviewerId notin reg.candidates:
+    raise newException(LedgerError,
+      if reg.candidates.len == 0: "not drawn yet: the pool is too small"
+      else: "not a candidate for this paper: " & r.reviewerId)
+
+proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
+  ## Record a review on a pending paper. An identified review is refused if
+  ## the reviewer has no stake, wrote the paper, or (`byRule`) is not a
+  ## candidate; with `requireSignatures`, also if not signed by a declared
+  ## key. A ring review (`ringSize > 0`) is refused unless its ring
+  ## signature verifies over the candidates. Either kind is refused as a
+  ## duplicate: same reviewer id, or for ring reviews the same link tag.
+  let i = l.findPending(paperId)
+  if i < 0: raise newException(LedgerError, "no pending registration for " & paperId)
+  if r.ringSize > 0: l.checkRingReview(l.pending[i], r)
+  else: l.checkIdentifiedReview(l.pending[i], r)
+  for existing in l.pending[i].reviews:
+    if existing.reviewerId == r.reviewerId:
+      raise newException(LedgerError, "duplicate review from " & r.reviewerId)
+  l.pending[i].reviews.add r
 
 proc acceptCount*(reg: Registration): int =
   ## How many reviews carry an accepting verdict.
@@ -429,7 +497,10 @@ proc commit*(l: var Ledger; reg: var Registration) =
   if reviewers.len > 0 and reviewPortion > 0:
     let rShare = reviewPortion div reviewers.len
     for r in reviewers:
-      l.balances[r] = l.balances.getOrDefault(r, 0) + rShare
+      # an anonymous reviewer is paid into the common pool: crediting the
+      # link tag would make a balance nobody can claim without unmasking
+      let payee = if r.startsWith("link:"): reviewPoolId else: r
+      l.balances[payee] = l.balances.getOrDefault(payee, 0) + rShare
   l.papers[p.id] = p
   l.order.add p.id
   for i in 0 ..< l.pending.len:

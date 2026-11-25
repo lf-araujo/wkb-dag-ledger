@@ -1,8 +1,9 @@
 ## Identities: ORCID check digits, keys, signatures, declarations, sealed
-## messages, storage, and signed reviews on the ledger.
+## messages, storage, signed reviews and sign-offs, and ring-signed
+## (anonymous) reviews on the ledger.
 ##   nim c -r --hints:off --path:src tests/test_identity.nim
 
-import std/[os, tables]
+import std/[os, tables, json, sequtils, strutils]
 import wkbdag
 
 var fails = 0
@@ -147,6 +148,109 @@ block:
   let named = makePaper("Named Author", @[alice.keyId, "Dana"], cites)
   l.recordSignoff(alice.signSignoff(named.id))
   check "an author without a key can never sign", l.missingSignoffs(named) == @["Dana"]
+
+# -- ring signatures ---------------------------------------------------------------
+block:
+  var keys: seq[tuple[secret: Scalar; public: Point]]
+  for i in 0 ..< 5: keys.add newRingKey()
+  let ring = keys.mapIt(it.public)
+  let sig = ringSign(keys[2].secret, ring, "paper-A", "accept")
+  check "ring signature verifies", ringVerify(ring, "paper-A", "accept", sig)
+  check "altered message fails", not ringVerify(ring, "paper-A", "reject", sig)
+  check "other scope fails", not ringVerify(ring, "paper-B", "accept", sig)
+  check "reordered ring fails",
+    not ringVerify(@[ring[1], ring[0], ring[2], ring[3], ring[4]], "paper-A", "accept", sig)
+  check "encoding round-trips",
+    ringVerify(ring, "paper-A", "accept", decodeRingSignature(sig.encode))
+  let again = ringSign(keys[2].secret, ring, "paper-A", "reject")
+  check "same key, same scope: same tag", again.tag == sig.tag
+  let other = ringSign(keys[2].secret, ring, "paper-B", "accept")
+  check "same key, other scope: unlinkable tag", other.tag != sig.tag
+  let someoneElse = ringSign(keys[3].secret, ring, "paper-A", "accept")
+  check "other key, same scope: other tag", someoneElse.tag != sig.tag
+  check "single-member ring", ringVerify(@[ring[0]], "s", "m",
+                                         ringSign(keys[0].secret, @[ring[0]], "s", "m"))
+  let outsider = newRingKey()
+  try:
+    discard ringSign(outsider.secret, ring, "paper-A", "accept")
+    check "key outside the ring cannot sign", false
+  except RingError:
+    check "key outside the ring cannot sign", true
+  var forged = sig
+  forged.tag = someoneElse.tag
+  check "swapped tag fails", not ringVerify(ring, "paper-A", "accept", forged)
+
+# -- anonymous reviews on the ledger ----------------------------------------------
+block:
+  var people: seq[Identity]
+  for orcid in ["0000-0002-1825-0097", "0000-0002-1694-233X", "0000-0001-5109-3700",
+                "0000-0002-9079-593X", "0000-0003-1415-9269", "0000-0001-8135-3489"]:
+    people.add newIdentity(orcid)
+  var l = newLedger(600, people.mapIt(it.keyId))
+  l.byRule = true
+  l.drawSize = 4
+  l.drawMin = 4
+  for p in people: l.recordDeclaration(p.declare("2026-11-25"))
+  check "declaration carries the ring key", l.declarations[people[0].keyId].ring ==
+                                            people[0].ringKeyId
+  l.importPaper("10.10/genesis", "G10", @["elder"])
+  let p = makePaper("Anonymous", @[people[0].keyId],
+                    @[Citation(paperId: l.genesisDoi["10.10/genesis"])])
+  l.submit(p)
+  let cands = l.candidatesOf(p.id)
+  check "four candidates drawn", cands.len == 4
+  var reviewers: seq[Identity]
+  for c in cands:
+    for q in people:
+      if q.keyId == c: reviewers.add q
+  let r1 = l.signRingReview(reviewers[0], p.id, rvAccept, "sound")
+  check "reviewer id is a link tag", r1.reviewerId.startsWith("link:")
+  check "reviewer id names nobody", r1.reviewerId notin cands
+  l.addReview(p.id, r1)
+  check "ring review recorded", l.pending[0].reviews.len == 1
+  try:
+    l.addReview(p.id, l.signRingReview(reviewers[0], p.id, rvReject))
+    check "second review by the same candidate refused", false
+  except LedgerError:
+    check "second review by the same candidate refused", true
+  var tampered = l.signRingReview(reviewers[1], p.id, rvReject)
+  tampered.verdict = rvAccept
+  try:
+    l.addReview(p.id, tampered)
+    check "tampered ring review refused", false
+  except LedgerError:
+    check "tampered ring review refused", true
+  try:
+    discard l.signRingReview(people[0], p.id, rvAccept)
+    check "author (not a candidate) cannot sign", false
+  except LedgerError:
+    check "author (not a candidate) cannot sign", true
+  l.addReview(p.id, l.signRingReview(reviewers[1], p.id, rvAccept))
+  l.extendDraw(p.id)                  # pool of 5 after conflicts: one more
+  check "review signed before an extension still counts",
+    l.pending[0].reviews.len == 2
+  l.addReview(p.id, l.signRingReview(reviewers[2], p.id, rvAccept))
+  var reg = l.pending[0]
+  check "three anonymous accepts commit", l.readyToCommit(reg)
+  let poolBefore = l.balances.getOrDefault(reviewPoolId)
+  l.commit(reg)
+  check "anonymous reviewers are paid into the pool",
+    l.balances.getOrDefault(reviewPoolId) > poolBefore
+  check "no balance under a link tag",
+    toSeq(l.balances.keys).allIt(not it.startsWith("link:"))
+
+# -- an identity from before ring keys gets one on load -----------------------------
+block:
+  let id = newIdentity("0000-0002-1825-0097")
+  let path = getTempDir() / "wkb-identity-test-" & $getCurrentProcessId() / "old.json"
+  id.saveIdentity(path)
+  var j = parseFile(path)
+  j.delete("ringSecret")
+  writeFile(path, $j)
+  let loaded = loadIdentity(path)
+  check "old identity: keys kept", loaded.keyId == id.keyId
+  check "old identity: ring key added and saved",
+    parseFile(path).hasKey("ringSecret") and loadIdentity(path).ringKeyId == loaded.ringKeyId
 
 if fails > 0:
   echo $fails, " FAILURES"

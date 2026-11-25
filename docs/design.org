@@ -145,6 +145,24 @@ read off who they are. Hence:
 - A reviewer may later claim a review on purpose (by revealing the
   link tag's secret); nobody else can.
 
+How the code does it (=src/wkbring.nim=, =signRingReview= and =addReview=
+in =src/wkbdag.nim=):
+- Each identity holds a second key, on ristretto255, for ring signatures;
+  its declaration names it (=ring=), so the ring of a paper's candidates
+  can be read off the ledger. A candidate without a declared ring key is
+  left out of the ring. Older key files get a ring key on first load.
+- The ring is the first =n= candidates in draw order, and the review
+  records =n=. Extensions only append candidates, so a review signed
+  before an extension still verifies.
+- The link tag is scoped to the draw seed (the paper id; a revision keeps
+  its original's seed): one review per candidate per paper, the same tag
+  across revision rounds, and no link between a reviewer's tags on
+  different papers. The tag is the review's reviewer id.
+- The reviewer share of an anonymous review is paid into a common pool
+  (=pool:reviews=) until blind tokens can pay it out unlinkably.
+- Cartouche still sends identified reviews: ring-signing needs the
+  candidate set, which it will get with the archive peers.
+
 Consequences for the rest of the design:
 - *Weights (§2):* per-reviewer weights would identify the reviewer, so
   trust enters at eligibility (the pool holds only identities above a
@@ -644,7 +662,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [5/17]
+* Tasks: workflow alignment [6/17]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
@@ -655,9 +673,9 @@ results follow from the code and data/. That is §4.
 - [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; the last round asks for sign-off on the version sent
 - [X] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw (=dag-extend=); =dag-candidates= verifies it. =dag-init --rule [--draw=K/min]=; trust floor and liveness still to add to the pool. Tests written, not yet run
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
-- [ ] Anonymous reviews: linkable ring signatures over the candidate set; one review per link tag; same tag across revision rounds
+- [X] Anonymous reviews: linkable ring signatures (bLSAG over ristretto255, =src/wkbring.nim=) over the candidates' ring keys; the declaration carries each person's ring key; the link tag is scoped to the draw seed, so one review per candidate per paper and the same tag across revisions, unlinkable across papers; =dag-review= on a =--rule= ledger signs this way. Tests written, not yet run
 - [X] Reviewer rewards: every completed review is paid (any verdict but abstain), not only acceptances
-- [ ] Pay reviews unlinkably (blind tokens or a common pool), once reviews are anonymous
+- [ ] Pay reviews unlinkably: anonymous reviewers' share now goes to a common pool (=pool:reviews=); blind tokens to redeem it are still to do
 - [ ] Light peers: minimal local ledger (table in the workflow section), proofs against state roots from several archives; =dag-sync= refreshes the slice, =--archive= copies all
 - [ ] Archive peers: full ledger, derived state, published state root
 - [ ] Push the paper to every candidate with the request (no on-demand fetch while under review)

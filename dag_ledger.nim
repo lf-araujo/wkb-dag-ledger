@@ -25,7 +25,8 @@
 ##                                       have signed off this exact version
 ##   dag-review <paperId> <accept|reject|sendback|abstain>
 ##                                     -- review a pending paper, signed with your
-##                                        key (without one: git user.name, unsigned)
+##                                        key (without one: git user.name, unsigned);
+##                                        on a --rule ledger ring-signed, anonymous
 ##   dag-status                        -- ledger summary
 ##   dag-pending                       -- list pending registrations
 ##   dag-citedby <paperId>             -- who cites this paper
@@ -82,7 +83,8 @@ proc ledgerJson(l: Ledger): JsonNode =
      "edges": edges, "signoffs": signoffs, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "requireSignatures": l.requireSignatures,
      "declarations": toSeq(l.declarations.values).mapIt(
-       %*{"orcid": it.orcid, "key": it.key, "issued": it.issued, "sig": it.sig})}
+       %*{"orcid": it.orcid, "key": it.key, "issued": it.issued, "ring": it.ring,
+          "sig": it.sig})}
 
 proc citationsOf(j: JsonNode): seq[Citation] =
   for c in j["citations"]:
@@ -130,7 +132,8 @@ proc onDagReview(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
       else: rvAccept
     ledger.addReview(pid, Review(paperId: pid, reviewerId: j["reviewer"].getStr(),
                                  verdict: verdict, comment: j{"comment"}.getStr(),
-                                 signature: j{"signature"}.getStr()))
+                                 signature: j{"signature"}.getStr(),
+                                 ringSize: j{"ringSize"}.getInt()))
     for i in 0 ..< ledger.pending.len:
       if ledger.pending[i].paper.id == pid:
         if ledger.readyToCommit(ledger.pending[i]):
@@ -182,6 +185,7 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
         l.recordDeclaration(Declaration(orcid: d["orcid"].getStr(),
                                         key: d["key"].getStr(),
                                         issued: d["issued"].getStr(),
+                                        ring: d{"ring"}.getStr(),
                                         sig: d["sig"].getStr()))
       except LedgerError:
         discard                     # an invalid declaration is not adopted
@@ -229,7 +233,7 @@ proc onDagExtend(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
 
 proc declarationJson(d: Declaration): JsonNode =
   %*{"t": "dag-declaration", "orcid": d.orcid, "key": d.key,
-     "issued": d.issued, "sig": d.sig}
+     "issued": d.issued, "ring": d.ring, "sig": d.sig}
 
 proc declareMine(): string =
   ## Record this machine's declaration on the ledger and send it to peers.
@@ -246,6 +250,7 @@ proc onDagDeclaration(app: var App; j: JsonNode; isHost: bool; reply, relay: Col
     ledger.recordDeclaration(Declaration(orcid: j["orcid"].getStr(),
                                          key: j["key"].getStr(),
                                          issued: j["issued"].getStr(),
+                                         ring: j{"ring"}.getStr(),
                                          sig: j["sig"].getStr()))
     app.msg = "dag: " & j["orcid"].getStr() & " declared a key"
   except LedgerError as e:
@@ -397,7 +402,9 @@ proc extend*(app: var App) =
       if not loadMyIdentity():
         return "dag: no key yet -- dag-identity <your ORCID iD>"
       result = "dag: " & myIdentity.orcid & "  " & myIdentity.keyId
-      if dagReady and ledger.orcidOf(myIdentity.keyId) != myIdentity.orcid:
+      let declared = ledger.declarations.getOrDefault(myIdentity.keyId)
+      if dagReady and (declared.orcid != myIdentity.orcid or
+                       declared.ring != myIdentity.ringKeyId):
         try:
           result.add "\n" & declareMine()
         except LedgerError as e:
@@ -501,15 +508,19 @@ proc extend*(app: var App) =
           if reg.paper.id.startsWith(pid):
             pid = reg.paper.id; break
       try:
+        # drawn by rule: anonymous, ring-signed over the candidates
         let review =
-          if haveIdentity: myIdentity.signReview(pid, verdict)
+          if ledger.byRule and haveIdentity:
+            ledger.signRingReview(myIdentity, pid, verdict)
+          elif haveIdentity: myIdentity.signReview(pid, verdict)
           else: Review(paperId: pid, reviewerId: reviewer, verdict: verdict)
         ledger.addReview(pid, review)
         # broadcast the review to collab peers
         collabBroadcast(%*{"t": "dag-review", "paperId": pid,
                            "reviewer": review.reviewerId, "verdict": $verdict,
                            "comment": review.comment,
-                           "signature": review.signature})
+                           "signature": review.signature,
+                           "ringSize": review.ringSize})
         # check if ready to commit
         for i in 0 ..< ledger.pending.len:
           if ledger.pending[i].paper.id == pid:
@@ -586,8 +597,10 @@ proc extend*(app: var App) =
                     (if ledger.verifyDraw(reg): ", draw verified" else: ", DRAW DOES NOT VERIFY")]
       for c in reg.candidates:
         let orcid = ledger.orcidOf(c)
+        let ringless = ledger.declarations.getOrDefault(c).ring.len == 0
         lines.add "  " & (if c.len > 28: c[0 ..< 28] & "…" else: c) &
                   (if orcid.len > 0: "  " & orcid else: "") &
+                  (if ringless: "  (no ring key: cannot review anonymously)" else: "") &
                   (if c == myKeyId(): "  (you)" else: "")
       lines.join("\n"))
 

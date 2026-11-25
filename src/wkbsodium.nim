@@ -2,8 +2,8 @@
 ##
 ## Loaded at run time (`dynlib`), so building needs no headers: Linux and the
 ## BSDs use the system libsodium, macOS and Windows ship the library next to
-## the program. Only what is used is bound; the ristretto255 group operations
-## for ring signatures come with that feature.
+## the program. Only what is used is bound: Ed25519 signatures, sealed boxes,
+## BLAKE2b, and the ristretto255 group for the ring signatures (`wkbring`).
 
 when defined(windows):
   const sodiumLib = "libsodium(|-26|-23).dll"
@@ -19,6 +19,9 @@ const
   boxPublicKeyBytes* = 32
   boxSecretKeyBytes* = 32
   sealBytes* = 48               ## overhead of crypto_box_seal
+  ristrettoBytes* = 32          ## a ristretto255 point (encoded)
+  scalarBytes* = 32             ## a ristretto255 scalar
+  ristrettoHashBytes* = 64      ## input to from_hash / scalar_reduce
 
 {.push dynlib: sodiumLib, cdecl.}
 proc sodium_init*(): cint {.importc.}
@@ -32,6 +35,17 @@ proc crypto_sign_ed25519_sk_to_curve25519*(curveSk, edSk: ptr byte): cint {.impo
 proc crypto_box_seal*(c: ptr byte; m: ptr byte; mlen: culonglong; pk: ptr byte): cint {.importc.}
 proc crypto_box_seal_open*(m: ptr byte; c: ptr byte; clen: culonglong;
                            pk, sk: ptr byte): cint {.importc.}
+proc crypto_generichash*(output: ptr byte; outlen: csize_t; input: ptr byte;
+                         inlen: culonglong; key: ptr byte; keylen: csize_t): cint {.importc.}
+proc crypto_core_ristretto255_is_valid_point*(p: ptr byte): cint {.importc.}
+proc crypto_core_ristretto255_add*(r, p, q: ptr byte): cint {.importc.}
+proc crypto_core_ristretto255_from_hash*(p, r: ptr byte): cint {.importc.}
+proc crypto_core_ristretto255_scalar_random*(r: ptr byte) {.importc.}
+proc crypto_core_ristretto255_scalar_reduce*(r, s: ptr byte) {.importc.}
+proc crypto_core_ristretto255_scalar_mul*(z, x, y: ptr byte) {.importc.}
+proc crypto_core_ristretto255_scalar_sub*(z, x, y: ptr byte) {.importc.}
+proc crypto_scalarmult_ristretto255*(q, n, p: ptr byte): cint {.importc.}
+proc crypto_scalarmult_ristretto255_base*(q, n: ptr byte): cint {.importc.}
 {.pop.}
 
 var initialised = false

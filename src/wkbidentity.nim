@@ -6,9 +6,13 @@
 ## signed by the key -- binds it to the person (the IDEBT declaration record).
 ## The same key, converted to X25519, receives sealed messages (the archives'
 ## co-author mailbox): anyone can encrypt to a key id, only its holder opens.
+## A second, ristretto255 key signs anonymous peer reviews as one member of
+## a ring (`wkbring`); the declaration names it too, so the ring of a
+## paper's candidates can be read off the ledger.
 
 import std/[json, os, strutils]
-import wkbsodium
+import wkbsodium, wkbring
+export wkbring
 
 type
   PublicKey* = array[signPublicKeyBytes, byte]
@@ -18,12 +22,15 @@ type
     orcid*: string
     public*: PublicKey
     secret: SecretKey
+    ringPublic*: Point        ## ring key, for anonymous peer reviews
+    ringSecret: Scalar
 
   Declaration* = object
     ## "This ORCID iD controls this key", signed by the key.
     orcid*: string
     key*: string            ## key id ("ed25519:<hex>")
     issued*: string         ## ISO date
+    ring*: string           ## ring key id ("ristretto255:<hex>"), may be ""
     sig*: string            ## hex signature over `declarationText`
 
   IdentityError* = object of CatchableError
@@ -95,6 +102,9 @@ proc newIdentity*(orcid: string): Identity =
   result.orcid = orcid
   if crypto_sign_keypair(addr result.public[0], addr result.secret[0]) != 0:
     raise newException(IdentityError, "key generation failed")
+  (result.ringSecret, result.ringPublic) = newRingKey()
+
+proc ringKeyId*(id: Identity): string = id.ringPublic.ringKeyId
 
 proc sign*(id: Identity; message: string): string =
   ## Detached signature, hex.
@@ -119,15 +129,29 @@ proc verify*(key, message, signature: string): bool =
 # -- declarations --------------------------------------------------------------
 
 proc declarationText*(d: Declaration): string =
-  ## The exact bytes a declaration signs.
-  "wkb-dag declaration\norcid " & d.orcid & "\nkey " & d.key & "\nissued " & d.issued
+  ## The exact bytes a declaration signs (the ring line only when there is
+  ## a ring key, so older declarations still verify).
+  result = "wkb-dag declaration\norcid " & d.orcid & "\nkey " & d.key &
+           "\nissued " & d.issued
+  if d.ring.len > 0: result.add "\nring " & d.ring
 
 proc declare*(id: Identity; issued: string): Declaration =
-  result = Declaration(orcid: id.orcid, key: id.keyId, issued: issued)
+  result = Declaration(orcid: id.orcid, key: id.keyId, issued: issued,
+                       ring: id.ringKeyId)
   result.sig = id.sign(result.declarationText)
 
 proc valid*(d: Declaration): bool =
+  if d.ring.len > 0:
+    try: discard parseRingKey(d.ring)
+    except RingError: return false
   validOrcid(d.orcid) and verify(d.key, d.declarationText, d.sig)
+
+proc ringSign*(id: Identity; ring: openArray[Point]; scope, message: string): RingSignature =
+  ## Sign as one unnamed member of `ring` (which must hold our ring key).
+  try:
+    ringSign(id.ringSecret, ring, scope, message)
+  except RingError as e:
+    raise newException(IdentityError, e.msg)
 
 # -- sealed messages (the co-author mailbox) -----------------------------------
 
@@ -165,16 +189,25 @@ proc saveIdentity*(id: Identity; path: string) =
   ## Write the identity (with its secret key) readable by the owner only.
   createDir(path.parentDir)
   writeFile(path, $(%*{"orcid": id.orcid, "public": toHex(id.public),
-                       "secret": toHex(id.secret)}))
+                       "secret": toHex(id.secret),
+                       "ringSecret": scalarHex(id.ringSecret)}))
   setFilePermissions(path, {fpUserRead, fpUserWrite})
 
 proc loadIdentity*(path: string): Identity =
+  ## Read an identity. One made before ring keys existed gets a ring key
+  ## now, saved back to the file (re-declare it to publish the ring key).
+  var addRing = false
   try:
     let j = parseFile(path)
     result.orcid = j["orcid"].getStr
     result.public = fromHex[signPublicKeyBytes](j["public"].getStr)
     result.secret = fromHex[signSecretKeyBytes](j["secret"].getStr)
-  except KeyError, JsonParsingError, IOError, OSError:
+    if j.hasKey("ringSecret"):
+      result.ringSecret = parseScalar(j["ringSecret"].getStr)
+      result.ringPublic = ringPublic(result.ringSecret)
+    else:
+      addRing = true
+  except KeyError, JsonParsingError, IOError, OSError, RingError:
     raise newException(IdentityError, "cannot read identity " & path & ": " &
                        getCurrentExceptionMsg())
   if not validOrcid(result.orcid):
@@ -182,3 +215,6 @@ proc loadIdentity*(path: string): Identity =
   # the pair must belong together: sign and verify a probe
   if not verify(result.keyId, "probe", result.sign("probe")):
     raise newException(IdentityError, "identity keys do not match")
+  if addRing:
+    (result.ringSecret, result.ringPublic) = newRingKey()
+    result.saveIdentity(path)
