@@ -216,6 +216,7 @@ proc candidacies(a: Archive; key: string): JsonNode =
       entry["candidates"] = %reg.candidates
       entry["revision"] = %reg.revision
       entry["byField"] = %reg.byField
+      entry["warnings"] = %a.ledger.citationWarnings(reg.paper)
       entry["response"] = %(if reg.responses.len > 0: reg.responses[^1] else: "")
       var ring: seq[string]
       for p in a.ledger.ringOf(reg, reg.candidates.len): ring.add p.ringKeyId
@@ -293,7 +294,9 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
       if pid.len == 0:
         await req.errorReply(Http404, "not on the DAG"); return
       await req.jsonReply(Http200, %*{"paperId": pid, "doi": doi,
-                                      "reviewed": not a.ledger.papers[pid].imported})
+                                      "reviewed": not a.ledger.papers[pid].imported,
+                                      "status": $a.ledger.status(pid),
+                                      "title": a.ledger.papers[pid].title})
     of "trust":
       let key = req.queryParam("key")
       let score = a.ledger.trustScores().getOrDefault(key)

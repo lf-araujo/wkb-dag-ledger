@@ -690,6 +690,22 @@ block:
   check "the attestation is signed", r1.reviewText != r2.reviewText
   check "without it the signed text is unchanged", "reproduced" notin r1.reviewText
 
+# -- warnings for citations of papers that are not current -----------------------
+block:
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
+  l.importPaper("10.40/g", "G", @["old"])
+  let g = l.genesisDoi["10.40/g"]
+  let bad = makePaper("Flawed", @["alice@tox"], @[Citation(paperId: g)], fee = 0)
+  l.papers[bad.id] = bad
+  l.order.add bad.id
+  l.addStatusEdge(StatusEdge(kind: skRetracts, target: bad.id, issuers: @["alice@tox"],
+                             reason: "data error"))
+  let p = makePaper("Cites it", @["bob@tox"], @[Citation(paperId: bad.id)])
+  let w = l.citationWarnings(p)
+  check "a retracted citation is flagged", w.len == 1 and "retracted" in w[0] and "Flawed" in w[0]
+  check "a current citation is not",
+    l.citationWarnings(makePaper("Fine", @["bob@tox"], @[Citation(paperId: g)])).len == 0
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

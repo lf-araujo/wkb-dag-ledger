@@ -107,14 +107,17 @@ proc pullLedger*(archive: string): tuple[ledger: Ledger; height: int; root: stri
   result.height = records.len
   result.root = root
 
-proc lookupCitation*(archive: string; doi = ""; dagid = ""): tuple[paperId: string; reviewed: bool] =
-  ## The DAG paper a DOI or a dag id names on this archive, and whether it
-  ## was reviewed there (not imported); ("", false) if none.
+proc lookupCitation*(archive: string; doi = ""; dagid = ""):
+    tuple[paperId: string; reviewed: bool; status, title: string] =
+  ## The DAG paper a DOI or a dag id names on this archive, whether it was
+  ## reviewed there (not imported), its status (current, retracted, ...)
+  ## and title; paperId "" if none.
   let q = if doi.len > 0: "doi=" & encodeUrl(doi) else: "dagid=" & encodeUrl(dagid)
   try:
     let j = callJson(archive & "/lookup?" & q)
-    (j["paperId"].getStr, j{"reviewed"}.getBool)
-  except ArchiveError: ("", false)
+    (j["paperId"].getStr, j{"reviewed"}.getBool, j{"status"}.getStr("current"),
+     j{"title"}.getStr)
+  except ArchiveError: ("", false, "", "")
 
 proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committed: bool;
                                                history: string] =

@@ -1096,6 +1096,25 @@ proc status*(l: Ledger; id: PaperId): PaperStatus =
   elif corrected: psCorrected
   else: psCurrent
 
+proc replacementOf*(l: Ledger; id: PaperId): PaperId =
+  ## The version that supersedes a paper, or "".
+  for e in l.statusEdges(id):
+    if e.kind == skSupersedes: result = e.replacement
+
+proc citationWarnings*(l: Ledger; p: Paper): seq[string] =
+  ## A line for each paper `p` cites that is not current: retracted, under
+  ## an expression of concern, superseded (naming the new version), or
+  ## corrected. Shown to the authors before sign-off and to the reviewers.
+  for id in l.edgesOf(p):
+    let st = l.status(id)
+    if st == psCurrent: continue
+    let title = if l.papers.hasKey(id): l.papers[id].title else: id[0 ..< 8]
+    var line = "cites a " & $st & " paper: " & title
+    if st == psSuperseded:
+      let r = l.replacementOf(id)
+      if r.len > 0 and l.papers.hasKey(r): line.add " (now: " & l.papers[r].title & ")"
+    result.add line
+
 proc retract*(l: var Ledger; retractedId: PaperId; issuers: seq[string];
               reason: string): StatusEdge =
   ## Retract a committed paper (a `retracts` edge; the paper stays).
