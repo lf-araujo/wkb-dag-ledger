@@ -290,6 +290,7 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
       await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
                                       "reviews": reviews,
                                       "history": a.ledger.histories.getOrDefault(pid),
+                                      "publication": a.ledger.publications.getOrDefault(pid),
                                       "revealed": revealed})
     of "lookup":
       let doi = req.queryParam("doi").toLowerAscii

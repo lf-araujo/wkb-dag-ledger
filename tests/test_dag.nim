@@ -588,11 +588,11 @@ block:
     check "only an author publishes the history", true
   l.recordHistory(v2.id, hist, alice.keyId, alice.sign(historyText(v2.id, hist)))
   check "history appended to the accepted paper", l.histories[v2.id] == hist
-  try:
-    l.recordHistory(v2.id, hist, alice.keyId, alice.sign(historyText(v2.id, hist)))
-    check "history only once", false
-  except LedgerError:
-    check "history only once", true
+  let named = "ef".repeat(32)
+  let pub = "01".repeat(32)
+  l.recordHistory(v2.id, named, alice.keyId, alice.sign(historyText(v2.id, named, pub)), pub)
+  check "re-issued with names, the latest counts",
+    l.histories[v2.id] == named and l.publications[v2.id] == pub
 
 # -- field routing behind FIELD_MIN ----------------------------------------------
 block:

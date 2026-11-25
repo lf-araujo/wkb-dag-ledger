@@ -189,6 +189,9 @@ type
     seeds*: Table[PaperId, PaperId]      ## committed paper -> its draw seed
     revealed*: Table[string, string]     ## "<paper>|<link tag>" -> the reviewer's
                                          ## key, once claimed (after publication)
+    publications*: Table[PaperId, string]  ## committed paper -> its published object
+                                         ## (archive address: the text with the
+                                         ## review history at its end)
     histories*: Table[PaperId, string]   ## committed paper -> its review history
                                          ## (archive address of the document)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
@@ -611,22 +614,25 @@ proc revise*(l: var Ledger; r: Revision) =
   inc l.pending[i].revision
   l.pending[i].paper = r.paper
 
-proc historyText*(paperId: PaperId; address: string): string =
-  "wkb-dag history\npaper " & paperId & "\ndocument " & address
+proc historyText*(paperId: PaperId; address: string; publication = ""): string =
+  result = "wkb-dag history\npaper " & paperId & "\ndocument " & address
+  if publication.len > 0: result.add "\npublication " & publication
 
-proc recordHistory*(l: var Ledger; paperId: PaperId; address, signer, signature: string) =
+proc recordHistory*(l: var Ledger; paperId: PaperId; address, signer, signature: string;
+                    publication = "") =
   ## Append the review history to an accepted paper: a document with the
-  ## reviewers' comments (under their pseudonyms) and the authors' responses
-  ## of every round, published by one of its authors, once.
+  ## reviewers' comments and the authors' responses of every round, and
+  ## optionally the published object (the text with that history at its
+  ## end), from one of its authors. It is re-issued as reviewers claim
+  ## their pseudonyms, so their names appear: the latest one counts.
   if not l.isCommitted(paperId):
     raise newException(LedgerError, "history is for accepted papers")
-  if l.histories.hasKey(paperId):
-    raise newException(LedgerError, "this paper already has its history")
   if signer notin l.papers[paperId].authors:
     raise newException(LedgerError, "the history comes from one of the authors")
-  if not verify(signer, historyText(paperId, address), signature):
+  if not verify(signer, historyText(paperId, address, publication), signature):
     raise newException(LedgerError, "history signature does not verify")
   l.histories[paperId] = address
+  if publication.len > 0: l.publications[paperId] = publication
 
 proc claimText*(paperId: PaperId; tag, key: string): string =
   "wkb-dag claim\npaper " & paperId & "\ntag " & tag & "\nkey " & key

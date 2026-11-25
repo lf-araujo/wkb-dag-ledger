@@ -92,10 +92,13 @@ proc revisionRecord*(r: Revision): JsonNode =
   %*{"t": rkRevision, "old": r.old, "paper": paperRecord(r.paper),
      "response": r.response, "signer": r.signer, "signature": r.signature}
 
-proc historyRecord*(id: Identity; paperId: PaperId; address: string): JsonNode =
-  ## The review history of an accepted paper, signed by an author.
-  %*{"t": rkHistory, "paperId": paperId, "document": address, "signer": id.keyId,
-     "signature": id.sign(historyText(paperId, address))}
+proc historyRecord*(id: Identity; paperId: PaperId; address: string;
+                    publication = ""): JsonNode =
+  ## The review history of an accepted paper (and its published object),
+  ## signed by an author.
+  %*{"t": rkHistory, "paperId": paperId, "document": address,
+     "publication": publication, "signer": id.keyId,
+     "signature": id.sign(historyText(paperId, address, publication))}
 
 proc claimRecord*(id: Identity; paperId, seed: PaperId; tag: string): JsonNode =
   ## A reviewer's claim of their pseudonym on a published paper.
@@ -246,7 +249,8 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     (if e.withdraw: "endorsement withdrawn: " else: "endorsement: ") & e.endorsed
   of rkHistory:
     let pid = j.str("paperId")
-    l.recordHistory(pid, j.str("document"), j.str("signer"), j.str("signature"))
+    l.recordHistory(pid, j.str("document"), j.str("signer"), j.str("signature"),
+                    j{"publication"}.getStr)
     "history of " & pid
   of rkRevocation:
     let r = revocationOf(j)
