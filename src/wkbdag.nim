@@ -58,6 +58,8 @@ type
     citations*: seq[Citation]
     fee*: int                 ## coins burned to register
     content*: string          ## hash of the manuscript text ("" for imports)
+    blob*: string             ## archive address (BLAKE2b-256) of the copy
+                              ## reviewers get, a .docx; not part of the id
 
   SignOff* = object
     ## A co-author's consent: "I am an author of this paper, as it stands".

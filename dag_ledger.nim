@@ -76,7 +76,7 @@ proc ledgerJson(l: Ledger): JsonNode =
   var papers = newJArray()
   for pid, p in l.papers:
     papers.add %*{"id": p.id, "title": p.title, "authors": p.authors, "fee": p.fee,
-                  "content": p.content, "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+                  "content": p.content, "blob": p.blob, "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
   var balances = newJObject()
   for id, bal in l.balances: balances[id] = newJInt(bal)
   var genesis = newJObject()
@@ -111,7 +111,7 @@ proc onDagPaper(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSen
     let p = Paper(id: j["id"].getStr(), title: j["title"].getStr(),
                   authors: j["authors"].mapIt(it.getStr()),
                   citations: citationsOf(j), fee: defaultFee,
-                  content: j{"content"}.getStr())
+                  content: j{"content"}.getStr(), blob: j{"blob"}.getStr())
     if not ledger.isCommitted(p.id) and not ledger.pending.anyIt(it.paper.id == p.id):
       ledger.queue(p)
       let ext = j{"extensions"}.getInt()
@@ -174,7 +174,8 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
       let paper = Paper(id: p["id"].getStr(), title: p["title"].getStr(),
                         authors: p["authors"].mapIt(it.getStr()),
                         citations: citationsOf(p), fee: p["fee"].getInt(),
-                        content: p{"content"}.getStr())
+                        content: p{"content"}.getStr(),
+                        blob: p{"blob"}.getStr())
       l.papers[paper.id] = paper
     for k, v in j["balances"]: l.balances[k] = v.getInt()
     for k, v in j["genesis"]: l.genesisDoi[k] = v.getStr()
@@ -365,10 +366,42 @@ proc bufferPaper(a: App): tuple[paper: Paper; err: string] =
   (makePaper(title, ledger.resolveAuthors(authors), citations,
              content = contentHash(manuscriptText(text))), "")
 
+proc reviewCopy(a: App): string =
+  ## The Word copy reviewers get: the #+OTD_DOCX: target, or the .docx next
+  ## to the .org (what otd-export writes); "" if there is none.
+  let path = a.ed.fullText().orgHeader("OTD_DOCX")
+  if path.len > 0: return expandTilde(path)
+  if a.filePath.len > 0: return a.filePath.changeFileExt("docx")
+
+proc attachReviewCopy(a: App; p: var Paper): string =
+  ## With archives configured, upload the Word copy and point the paper at
+  ## it; "" on success, else why not. Without archives there is nothing to do.
+  let archives = loadArchives()
+  if archives.len == 0: return ""
+  let docx = a.reviewCopy()
+  if docx.len == 0 or not fileExists(docx):
+    return "no Word copy for the reviewers -- otd-export first"
+  if a.filePath.len > 0 and fileExists(a.filePath) and
+     getLastModificationTime(docx) < getLastModificationTime(a.filePath):
+    return "the Word copy is older than the manuscript -- save and otd-export first"
+  let data = readFile(docx)
+  var stored = 0
+  var errors: seq[string]
+  for url in archives:
+    try:
+      discard putBlob(url, data)
+      inc stored
+    except ArchiveError as e:
+      errors.add e.msg
+  if stored == 0:
+    return "could not upload the Word copy: " & errors.join("; ")
+  p.blob = blake2b256(data)
+
 proc submitBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
   ## Submit the current buffer; the error names any missing sign-offs.
   if not dagReady: return (Paper(), "no ledger (wkbenchless ctl dag-init first)", "")
-  let (p, err) = a.bufferPaper()
+  var (p, err) = a.bufferPaper()
+  if err.len == 0: err = a.attachReviewCopy(p)
   result.paper = p
   result.err = err
   if err.len > 0: return

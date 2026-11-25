@@ -66,7 +66,7 @@ proc signoffRecord*(s: SignOff): JsonNode =
 
 proc paperRecord*(p: Paper; extensions = 0): JsonNode =
   %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
-     "content": p.content, "extensions": extensions,
+     "content": p.content, "blob": p.blob, "extensions": extensions,
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
 
 proc reviewRecord*(r: Review): JsonNode =
@@ -110,6 +110,7 @@ proc paperOf*(j: JsonNode): Paper =
                      content = j{"content"}.getStr)
   if j{"id"}.getStr.len > 0 and j["id"].getStr != result.id:
     raise newException(LedgerError, "paper id does not match its content")
+  result.blob = j{"blob"}.getStr
 
 proc reviewOf*(j: JsonNode): Review =
   let verdict =
