@@ -284,7 +284,8 @@ by largest remainder, so no unit is lost.
   on: 70% to the cited papers (per paper, then half to their first and last
   authors, half to the rest; imported works through their authors' ORCID
   iDs), 30% to the reviewers (1.2 shares for a reproduced review). A paper
-  citing nothing on the DAG sends the 70% to the common pool. Splits are by
+  citing nothing on the DAG sends the 70% to the treasury (the DAG
+  funder's account, see below). Splits are by
   largest remainder: nothing is burned, nothing lost.
 - /Rejection, send-back, or a paper never finished/ costs nothing; a
   revision does not pay again. /Withdrawal/ (=dag-withdraw=, signed by any
@@ -294,6 +295,25 @@ by largest remainder, so no unit is lost.
   the key itself, and the archive pays it only when the key is on that
   ORCID record, so invented or borrowed ORCID iDs get nothing. The supply
   records the minting.
+
+*** The DAG funder and the treasury
+Whoever funds the network (archives, development, operation) is the /DAG
+funder/, named by its key in the genesis record. It benefits in two ways:
+- /A genesis allocation/: coins put into the treasury at genesis, on top of
+  the founders' supply.
+- /The treasury/: shares nobody can claim (imported works' authors with no
+  ORCID iD, the cited 70% of papers citing nothing on the DAG, rounding
+  remainders) go to the treasury account, which only the funder spends.
+Spending is a signed transfer record (=dag-transfer=): from an account by
+its own key, from the treasury by the funder's key, numbered per account
+so a transfer cannot be replayed.
+
+/Planned: selling coins./ Coins buy fees, so they are worth what a fee is
+worth. The treasury sells coins to institutions and, once that role
+exists, to funding agencies, who buy fees for their authors -- payment off
+the ledger, a signed transfer from the treasury on it. That is the
+funder's income. Later roles (editors, copy editors, funding agencies) fit
+the same structure: payees in the fee split, or buyers of coins.
 
 *** Reviewers: anonymous during review, revealed after publication
 Anonymity protects the review while it happens: nobody, the authors

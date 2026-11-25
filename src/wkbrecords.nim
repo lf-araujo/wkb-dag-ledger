@@ -29,9 +29,10 @@ const
   rkEndorsement* = "dag-endorsement"
   rkClaim* = "dag-claim"
   rkWithdraw* = "dag-withdraw"
+  rkTransfer* = "dag-transfer"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement, rkClaim, rkWithdraw]
+                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -53,10 +54,14 @@ const emptyRoot* = ""
 # -- encoding ------------------------------------------------------------------
 
 proc genesisRecord*(l: Ledger): JsonNode =
-  %*{"t": rkGenesis, "supply": l.supply div coinUnit, "founders": l.founders,
+  # the founders' supply; the funder's allocation is its own field
+  %*{"t": rkGenesis,
+     "supply": (l.supply - l.balances.getOrDefault(treasuryId)) div coinUnit,
+     "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
-     "trustFloor": l.trustFloor}
+     "trustFloor": l.trustFloor, "funder": l.funder,
+     "funderAllocation": l.balances.getOrDefault(treasuryId) div coinUnit}
 
 proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
@@ -110,6 +115,12 @@ proc claimRecord*(id: Identity; paperId, seed: PaperId; tag: string): JsonNode =
   let (proof, signature) = id.signClaim(paperId, seed, tag)
   %*{"t": rkClaim, "paperId": paperId, "tag": tag, "key": id.keyId,
      "proof": proof, "signature": signature}
+
+proc transferRecord*(id: Identity; fromId, toId: string; amount, seq: int): JsonNode =
+  ## A signed transfer of `amount` micro-coins; `fromId` is our key, or the
+  ## treasury when we are the funder; `seq` the account's next number.
+  %*{"t": rkTransfer, "from": fromId, "to": toId, "amount": amount, "seq": seq,
+     "signer": id.keyId, "signature": id.signTransfer(fromId, toId, amount, seq)}
 
 proc withdrawRecord*(id: Identity; paperId: PaperId): JsonNode =
   ## An author takes a paper out of review.
@@ -203,7 +214,8 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
       if first: "the log must start with genesis" else: "genesis only once")
   case kind
   of rkGenesis:
-    var g = newLedger(j{"supply"}.getInt, j.strs("founders"))
+    var g = newLedger(j{"supply"}.getInt, j.strs("founders"), j{"funder"}.getStr,
+                      j{"funderAllocation"}.getInt)
     g.requireSignatures = j{"requireSignatures"}.getBool
     g.byRule = j{"byRule"}.getBool
     g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
@@ -247,6 +259,11 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkTransfer:
+    let (fromId, toId) = (j.str("from"), j.str("to"))
+    let amount = j{"amount"}.getInt
+    l.signedTransfer(fromId, toId, amount, j{"seq"}.getInt, j.str("signer"), j.str("signature"))
+    "transferred " & formatCoins(amount) & " from " & fromId & " to " & toId
   of rkWithdraw:
     let pid = j.str("paperId")
     l.withdraw(pid, j.str("signer"), j.str("signature"))

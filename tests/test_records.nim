@@ -70,6 +70,14 @@ block:
     l.refused(paperRecord(makePaper("Unsigned", @[alice.keyId],
               @[Citation(paperId: paper.id)])))
 
+# -- genesis with a funder replays to the same treasury ------------------------------
+block:
+  let funder = newIdentity("0000-0002-1825-0097")
+  let g = newLedger(100, @["a@tox", "b@tox"], funder.keyId, 300)
+  let back = replay(@[genesisRecord(g)])
+  check "funder and allocation replay", back.funder == funder.keyId and
+    back.balances.getOrDefault(treasuryId) == 300 * coinUnit and back.supply == g.supply
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

@@ -818,6 +818,46 @@ block:
   except LedgerError:
     check "no reviews after withdrawal", true
 
+# -- the DAG funder: genesis allocation, the treasury, signed transfers -------------
+block:
+  let funder = newIdentity("0000-0002-1825-0097")
+  let buyer = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"], funder.keyId, 500)
+  check "the funder's allocation is in the treasury", l.balances[treasuryId] == 500 * coinUnit
+  check "on top of the founders' supply", l.supply == 560 * coinUnit and
+    l.balances["bob@tox"] == 20 * coinUnit
+  # the common pool is the treasury: an inaugural paper's cited share lands there
+  let p = makePaper("Inaugural", @["bob@tox"], @[], references = @[Reference(text: "x")])
+  l.submit(p)
+  for r in ["carol@tox", "dave@tox", "bob@tox"]:
+    if r != "bob@tox": l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+  l.founders.add "erin@tox"
+  l.addReview(p.id, Review(paperId: p.id, reviewerId: "erin@tox", verdict: rvAccept))
+  var reg = l.pending[0]
+  l.commit(reg)
+  check "unclaimable shares go to the treasury", l.balances[treasuryId] == 507 * coinUnit
+  # selling coins: the funder signs a transfer from the treasury
+  let amount = 50 * coinUnit
+  try:
+    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, buyer.keyId,
+                     buyer.signTransfer(treasuryId, buyer.keyId, amount, 1))
+    check "only the funder spends the treasury", false
+  except LedgerError:
+    check "only the funder spends the treasury", true
+  l.signedTransfer(treasuryId, buyer.keyId, amount, 1, funder.keyId,
+                   funder.signTransfer(treasuryId, buyer.keyId, amount, 1))
+  check "the funder sells coins", l.balances[buyer.keyId] == amount
+  try:
+    l.signedTransfer(treasuryId, buyer.keyId, amount, 1, funder.keyId,
+                     funder.signTransfer(treasuryId, buyer.keyId, amount, 1))
+    check "a transfer cannot be replayed", false
+  except LedgerError:
+    check "a transfer cannot be replayed", true
+  # an ordinary signed transfer, by the account's own key
+  l.signedTransfer(buyer.keyId, "bob@tox", coinUnit, 1, buyer.keyId,
+                   buyer.signTransfer(buyer.keyId, "bob@tox", coinUnit, 1))
+  check "a key transfers its own coins", l.balances[buyer.keyId] == amount - coinUnit
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

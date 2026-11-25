@@ -52,7 +52,10 @@ const
   trustMinRatio* = 100_000'i64           ## MIN_RATIO (1e-10 of trustUnit)
   reviewPoolId* = "pool:reviews"       ## where anonymous reviewers' pay goes,
                                        ## until it can be paid unlinkably
-  commonPoolId* = "pool:common"        ## shares nobody can claim (authors of
+  treasuryId* = "treasury"             ## the DAG funder's account: shares nobody
+                                       ## can claim go here, and the funder spends
+                                       ## it (signed transfers), e.g. selling coins
+  commonPoolId* = treasuryId           ## shares nobody can claim (authors of
                                        ## imported works without an ORCID iD)
 
 type
@@ -199,6 +202,8 @@ type
                                          ## (archive address of the document)
     faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
     withdrawn*: seq[PaperId]             ## papers their authors took out of review
+    funder*: string                      ## the DAG funder's key: controls the treasury
+    transferSeq*: Table[string, int]     ## per account: transfers made (replay guard)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
@@ -1060,11 +1065,17 @@ proc commit*(l: var Ledger; reg: var Registration) =
         discard l.drawCandidates(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
-proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
+proc newLedger*(initialSupply = 0; identities: seq[string] = @[]; funder = "";
+                funderAllocation = 0): Ledger =
   ## A fresh ledger; a genesis supply of `initialSupply` whole coins is split
   ## evenly among the founding identities (their starting stake against
-  ## sybil reviewers). Balances are kept in micro-coins (coinUnit).
-  result.supply = initialSupply * coinUnit
+  ## sybil reviewers). The DAG funder (`funder`, a key) controls the
+  ## treasury and receives `funderAllocation` whole coins into it at
+  ## genesis, on top of that supply. Balances are kept in micro-coins.
+  result.supply = (initialSupply + funderAllocation) * coinUnit
+  result.funder = funder
+  if funderAllocation > 0:
+    result.balances[treasuryId] = funderAllocation * coinUnit
   result.founders = identities
   result.drawSize = defaultDrawSize
   result.drawMin = defaultDrawMin
@@ -1172,6 +1183,15 @@ proc faucet*(l: var Ledger; toId: string; signature = "") =
   l.balances[toId] = faucetAmount
   l.supply += faucetAmount                     # minted: the supply says so
 
+proc transferText*(fromId, toId: string; amount, seq: int): string =
+  "wkb-dag transfer\nfrom " & fromId & "\nto " & toId & "\namount " & $amount &
+    "\nseq " & $seq
+
+proc signTransfer*(id: Identity; fromId, toId: string; amount, seq: int): string =
+  ## Sign a transfer; `fromId` is our key, or the treasury when we are the
+  ## funder. `seq` is the account's next number (transferSeq + 1).
+  id.sign(transferText(fromId, toId, amount, seq))
+
 proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
   ## An existing member invites a new author by transferring coins.
   ## This is the onboarding mechanism: you need coins to register a
@@ -1185,6 +1205,28 @@ proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
   l.balances[toId] = l.balances.getOrDefault(toId, 0) + amount
 
 # -- status edges: retraction, new version, correction, concern -------------
+
+proc signedTransfer*(l: var Ledger; fromId, toId: string; amount, seq: int;
+                     signer, signature: string) =
+  ## A transfer as a ledger record: signed by the sender's key -- for the
+  ## treasury, by the funder's key -- numbered so it cannot be replayed
+  ## (`seq` must be the account's next number). This is how the funder
+  ## sells coins: payment off the ledger, a signed transfer from the
+  ## treasury on it.
+  let owner = if fromId == treasuryId: l.funder else: fromId
+  if owner.len == 0 or signer != owner:
+    raise newException(LedgerError, "only " &
+      (if fromId == treasuryId: "the DAG funder" else: "the account's own key") &
+      " can transfer from " & fromId)
+  if l.isRevoked(signer): raise newException(LedgerError, "transfer by a revoked key")
+  if seq != l.transferSeq.getOrDefault(fromId) + 1:
+    raise newException(LedgerError, "transfer number " & $seq & " is not the next (" &
+                       $(l.transferSeq.getOrDefault(fromId) + 1) & ")")
+  if not verify(signer, transferText(fromId, toId, amount, seq), signature):
+    raise newException(LedgerError, "transfer signature does not verify")
+  l.transfer(fromId, toId, amount)
+  l.transferSeq[fromId] = seq
+
 proc quorum(l: Ledger; target: Paper; issuers: seq[string]): bool =
   ## At least `minReviewers` distinct staked identities, none an author.
   var seen: seq[string]
