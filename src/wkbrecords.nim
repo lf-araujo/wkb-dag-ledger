@@ -52,7 +52,7 @@ const emptyRoot* = ""
 # -- encoding ------------------------------------------------------------------
 
 proc genesisRecord*(l: Ledger): JsonNode =
-  %*{"t": rkGenesis, "supply": l.supply, "founders": l.founders,
+  %*{"t": rkGenesis, "supply": l.supply div coinUnit, "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
      "trustFloor": l.trustFloor}

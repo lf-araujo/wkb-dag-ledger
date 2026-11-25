@@ -268,6 +268,14 @@ reviewed paper exists yet, which everything after can cite.
 Mendeley keep in the .docx (CSL JSON, with the DOI), falling back to DOIs
 and =dag:= ids in the text; wkbenchless takes them from the =.bib=.
 
+*** Coins have decimals
+Balances, fees and pay are integers counted in micro-coins (=coinUnit=,
+one millionth of a coin), shown with decimals: exact arithmetic, so every
+peer replaying the log gets the same balances to the last unit, yet splits
+that whole coins could not make (three reviewers' 30% of a 10-coin fee,
+a reproduced review's extra 20%) come out right. Shares are apportioned
+by largest remainder, so no unit is lost.
+
 *** Reviewers: anonymous during review, revealed after publication
 Anonymity protects the review while it happens: nobody, the authors
 included, should know who is reviewing a paper under review. Once the

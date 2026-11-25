@@ -634,10 +634,10 @@ proc extend*(app: var App) =
       var lines: seq[string]
       lines.add "papers: " & $ledger.papers.len
       lines.add "pending: " & $ledger.pending.len
-      lines.add "supply: " & $ledger.supply
+      lines.add "supply: " & formatCoins(ledger.supply)
       lines.add "balances:"
       for id, bal in ledger.balances:
-        lines.add "  " & id & ": " & $bal
+        lines.add "  " & id & ": " & formatCoins(bal)
       lines.join("\n"))
 
   registerCtlVerb("dag-pending", "list pending registrations",
@@ -762,7 +762,7 @@ proc extend*(app: var App) =
       if args.len < 1: return "usage: dag-faucet <toId>"
       try:
         ledger.faucet(args[0])
-        a.msg = "dag: faucet gave " & $faucetAmount & " coins to " & args[0] &
+        a.msg = "dag: faucet gave " & formatCoins(faucetAmount) & " coins to " & args[0] &
                 toArchives(faucetRecord(args[0]))
         result = a.msg
       except LedgerError as e:
@@ -772,10 +772,12 @@ proc extend*(app: var App) =
     proc(a: var App; args: seq[string]; body: string): string =
       if not dagReady: return "dag: no ledger"
       if args.len < 3: return "usage: dag-transfer <from> <to> <amount>"
-      let amount = try: parseInt(args[2]) except: 0
+      # in coins, decimals allowed; the ledger counts micro-coins
+      let amount = try: int(parseFloat(args[2]) * coinUnit.float + 0.5) except: 0
       try:
         ledger.transfer(args[0], args[1], amount)
-        a.msg = "dag: transferred " & $amount & " from " & args[0] & " to " & args[1]
+        a.msg = "dag: transferred " & formatCoins(amount) & " coins from " & args[0] &
+                " to " & args[1]
         result = a.msg
       except LedgerError as e:
         result = "dag: " & e.msg)

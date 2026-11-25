@@ -113,10 +113,10 @@ block:
   let poolBefore = l.balances.getOrDefault(commonPoolId, 0)
   l.commit(reg)
   check "committed", l.isCommitted(p1.id)
-  check "alice paid", l.balances["alice@tox"] == aliceBefore - 10
+  check "alice paid", l.balances["alice@tox"] == aliceBefore - 10 * coinUnit
   # elder, an imported work's author without an ORCID iD: the common pool
   check "imported author without ORCID: share to the pool",
-    l.balances.getOrDefault(commonPoolId, 0) == poolBefore + 7
+    l.balances.getOrDefault(commonPoolId, 0) == poolBefore + 7 * coinUnit
 
   # generate the BibTeX entry for alice's paper (with its dagid)
   let bibOut = l.bibEntryFor(p1)
@@ -139,7 +139,7 @@ block:
   let aliceMid = l.balances["alice@tox"]
   l.commit(reg)
   check "alice earned from bob's citation",
-    l.balances["alice@tox"] == aliceMid + 8
+    l.balances["alice@tox"] == aliceMid + 8 * coinUnit   # 7 cited + 1 as a reviewer
 
   # the DAG: foundational <- p1 <- p2 (topological order)
   check "DAG has 3 papers", l.papers.len == 3
@@ -200,16 +200,16 @@ block:
   let aliceBefore = l.balances["alice@tox"]
   let bobBefore = l.balances["bob@tox"]
   l.commit(reg)
-  # fee = 10; citedPortion = 7 (70%), reviewPortion = 3 (30%)
+  # fee = 10 coins; citedPortion = 7 (70%), reviewPortion = 3 (30%)
   # elder's 7 is held for elder's ORCID iD until it declares a key
   # bob, carol, dave each get 1 (3 split among 3 reviewers)
-  check "alice paid full fee", l.balances["alice@tox"] == aliceBefore - 10
-  check "cited share held for the ORCID iD", l.held.getOrDefault("0000-0002-1825-0097") == 7
+  check "alice paid full fee", l.balances["alice@tox"] == aliceBefore - 10 * coinUnit
+  check "cited share held for the ORCID iD", l.held.getOrDefault("0000-0002-1825-0097") == 7 * coinUnit
   let elder = newIdentity("0000-0002-1825-0097")
   l.recordDeclaration(elder.declare("2026-11-25"))
-  check "held share paid on declaration", l.balances.getOrDefault(elder.keyId) == 7 and
+  check "held share paid on declaration", l.balances.getOrDefault(elder.keyId) == 7 * coinUnit and
     not l.held.hasKey("0000-0002-1825-0097")
-  check "bob earned reviewer reward", l.balances["bob@tox"] == bobBefore + 1
+  check "bob earned reviewer reward", l.balances["bob@tox"] == bobBefore + 1 * coinUnit
 
 # -- stake: a faucet balance is not stake (the Sybil hole) ---------------------
 block:
@@ -233,9 +233,8 @@ block:
 block:
   var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox", "erin@tox"])
   l.importPaper("10.8/genesis", "G8", @["elder@tox"])
-  # fee 100: with the default 10, 3 coins among 4 reviewers leaves one at 0
   let p = makePaper("Pay Test", @["alice@tox"],
-                    @[Citation(paperId: l.genesisDoi["10.8/genesis"])], fee = 100)
+                    @[Citation(paperId: l.genesisDoi["10.8/genesis"])])
   l.submit(p)
   for r in ["bob@tox", "carol@tox", "dave@tox"]:
     l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
@@ -581,7 +580,7 @@ block:
   let bobBefore = l.balances["bob@tox"]
   l.commit(done)
   check "the revision is committed", l.isCommitted(v2.id) and not l.isCommitted(v1.id)
-  check "the send-back review is paid once", l.balances["bob@tox"] == bobBefore + 1
+  check "the send-back review is paid once", l.balances["bob@tox"] == bobBefore + 1 * coinUnit
   let hist = "cd".repeat(32)
   try:
     l.recordHistory(v2.id, hist, mallory.keyId, mallory.sign(historyText(v2.id, hist)))
@@ -711,8 +710,7 @@ block:
 # -- reviewer pay: 20% more for a reproduced review ---------------------------------
 block:
   var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
-  let p = makePaper("Pay weights", @["alice@tox"], @[], references = @[Reference(text: "x")],
-                    fee = 100)
+  let p = makePaper("Pay weights", @["alice@tox"], @[], references = @[Reference(text: "x")])
   l.submit(p)
   var rb = Review(paperId: p.id, reviewerId: "bob@tox", verdict: rvAccept, reproduced: "yes")
   l.addReview(p.id, rb)
@@ -723,7 +721,9 @@ block:
   l.commit(reg)
   let bob = l.balances["bob@tox"] - b0
   let carol = l.balances["carol@tox"] - c0
-  check "a reproduced review earns 20% more", bob * 10 == carol * 12 or bob > carol
+  check "a reproduced review earns exactly 20% more", bob * 10 == carol * 12
+  check "coins shown with decimals", formatCoins(2_750_000) == "2.75" and
+    formatCoins(10 * coinUnit) == "10" and formatCoins(-500_000) == "-0.5"
 
 if fails > 0:
   echo $fails, " FAILURES"

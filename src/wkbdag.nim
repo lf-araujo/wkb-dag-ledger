@@ -36,9 +36,12 @@ export wkbidentity
 
 const
   minReviewers* = 3            ## the consensus threshold
-  defaultFee* = 10             ## coins to register a paper
+  coinUnit* = 1_000_000        ## balances, fees and pay are integers in micro-coins:
+                               ## exact (every peer computes the same) yet with
+                               ## decimals when shown (formatCoins)
+  defaultFee* = 10 * coinUnit  ## 10 coins to register a paper
   reviewerShare* = 30          ## % of the fee that goes to reviewers
-  faucetAmount* = 5           ## coins given to a new identity (once)
+  faucetAmount* = 5 * coinUnit ## 5 coins given to a new identity (once)
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   defaultFieldMin* = 3 * defaultDrawSize ## FIELD_MIN: a field's own pool, after
@@ -1002,18 +1005,32 @@ proc commit*(l: var Ledger; reg: var Registration) =
         discard l.drawCandidates(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
+proc formatCoins*(units: int): string =
+  ## Micro-coins as coins with decimals, trailing zeros dropped: "10",
+  ## "0.75", "-2.5".
+  let sign = if units < 0: "-" else: ""
+  let a = abs(units)
+  result = sign & $(a div coinUnit)
+  let frac = a mod coinUnit
+  if frac > 0:
+    var f = $frac
+    while f.len < 6: f = "0" & f
+    while f.len > 0 and f[^1] == '0': f.setLen f.len - 1
+    result.add "." & f
+
 proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
-  ## A fresh ledger; a genesis supply is split evenly among the founding
-  ## identities (their starting stake against sybil reviewers).
-  result.supply = initialSupply
+  ## A fresh ledger; a genesis supply of `initialSupply` whole coins is split
+  ## evenly among the founding identities (their starting stake against
+  ## sybil reviewers). Balances are kept in micro-coins (coinUnit).
+  result.supply = initialSupply * coinUnit
   result.founders = identities
   result.drawSize = defaultDrawSize
   result.drawMin = defaultDrawMin
   result.fieldMin = defaultFieldMin
   if identities.len > 0 and initialSupply > 0:
-    let share = initialSupply div identities.len
-    for id in identities:
-      result.balances[id] = share
+    let shares = apportion(initialSupply * coinUnit, newSeq[int](identities.len).mapIt(1))
+    for i, id in identities:
+      result.balances[id] = shares[i]
 
 proc importPaper*(l: var Ledger; doi: string; title: string;
                   authors: seq[string]; orcids: seq[string] = @[]) =
