@@ -76,7 +76,7 @@ proc onDagPaper(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSen
     if not ledger.isCommitted(p.id) and not ledger.pending.anyIt(it.paper.id == p.id):
       ledger.pending.add Registration(paper: p)
       app.msg = "dag: paper for review -- '" & p.title &
-                "' -- wkbctl dag-review " & p.id[0 ..< 8] & " accept"
+                "' -- wkbenchless ctl dag-review " & p.id[0 ..< 8] & " accept"
   except CatchableError:
     app.msg = "dag: malformed dag-paper message"
 
@@ -512,7 +512,7 @@ proc extend*(app: var App) =
   defcommand("dag-submit", "Submit this buffer as a paper to the DAG",
              proc(a: var App) =
     if not dagReady:
-      a.msg = "dag: no ledger (wkbctl dag-init first)"; return
+      a.msg = "dag: no ledger (wkbenchless ctl dag-init first)"; return
     let (title, authors, citeKeys) = a.extractPaper()
     if title.len == 0:
       a.msg = "dag: no #+TITLE: header"; return
