@@ -27,9 +27,10 @@ const
   rkRevision* = "dag-revision"
   rkHistory* = "dag-history"
   rkEndorsement* = "dag-endorsement"
+  rkClaim* = "dag-claim"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement]
+                  rkEndorsement, rkClaim]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -95,6 +96,12 @@ proc historyRecord*(id: Identity; paperId: PaperId; address: string): JsonNode =
   ## The review history of an accepted paper, signed by an author.
   %*{"t": rkHistory, "paperId": paperId, "document": address, "signer": id.keyId,
      "signature": id.sign(historyText(paperId, address))}
+
+proc claimRecord*(id: Identity; paperId, seed: PaperId; tag: string): JsonNode =
+  ## A reviewer's claim of their pseudonym on a published paper.
+  let (proof, signature) = id.signClaim(paperId, seed, tag)
+  %*{"t": rkClaim, "paperId": paperId, "tag": tag, "key": id.keyId,
+     "proof": proof, "signature": signature}
 
 proc endorsementRecord*(e: Endorsement): JsonNode =
   %*{"t": rkEndorsement, "endorser": e.endorser, "endorsed": e.endorsed,
@@ -227,6 +234,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkClaim:
+    let pid = j.str("paperId")
+    l.claimReview(pid, j.str("tag"), j.str("key"), j.str("proof"), j.str("signature"))
+    "review of " & pid & " claimed by " & j.str("key")
   of rkEndorsement:
     let e = Endorsement(endorser: j.str("endorser"), endorsed: j.str("endorsed"),
                         issued: j.str("issued"), withdraw: j{"withdraw"}.getBool,

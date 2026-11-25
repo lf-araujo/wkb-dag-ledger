@@ -207,3 +207,47 @@ proc ringVerify*(ring: openArray[RingPoint]; scope, message: string;
     c == sig.c0
   except RingError:
     false
+
+# -- claiming a pseudonym (after publication) --------------------------------------
+# A reviewer reveals that a link tag is theirs with a Chaum-Pedersen proof:
+# the same secret x gives both their declared ring key P = x G and the tag
+# I = x h(scope). Nobody without x can make it; it reveals nothing more.
+
+proc parseTag*(tagText: string): RingPoint =
+  ## "link:<hex>" (a review's reviewer id) back to the tag point.
+  let hexPart = if tagText.startsWith("link:"): tagText[5 .. ^1] else: tagText
+  result = unhex[ristrettoBytes](hexPart)
+  ensureSodium()
+  if crypto_core_ristretto255_is_valid_point(addr result[0]) != 1:
+    raise newException(RingError, "not a link tag: " & tagText)
+
+proc dleqChallenge(scope, context: string; P, I, A, B: RingPoint): RingScalar =
+  hashToScalar("wkb-dag claim\nscope " & scope & "\ncontext " & context & "\n" &
+               str(P) & str(I) & str(A) & str(B))
+
+proc proveTag*(secret: RingScalar; scope, context: string): string =
+  ## Proof that the tag of `secret` in `scope` belongs to its ring key,
+  ## bound to `context` (what is being claimed). Hex "c.s".
+  ensureSodium()
+  let h = linkBase(scope)
+  let P = mulBase(secret)
+  let I = mul(secret, h)
+  let r = randomScalar()
+  let c = dleqChallenge(scope, context, P, I, mulBase(r), mul(r, h))
+  let s = r - c * secret
+  hex(c) & "." & hex(s)
+
+proc verifyTag*(ringKey, tag: RingPoint; scope, context, proof: string): bool =
+  ## True if `proof` shows `tag` (in `scope`) comes from `ringKey`'s secret.
+  ensureSodium()
+  let parts = proof.split('.')
+  if parts.len != 2: return false
+  try:
+    let c = unhex[scalarBytes](parts[0])
+    let s = unhex[scalarBytes](parts[1])
+    let h = linkBase(scope)
+    let A = mulBase(s) + mul(c, ringKey)
+    let B = mul(s, h) + mul(c, tag)
+    dleqChallenge(scope, context, ringKey, tag, A, B) == c
+  except RingError:
+    false

@@ -184,6 +184,11 @@ type
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
     revocations*: Table[string, Revocation]  ## revoked keys: they sign nothing new
+    heldReviews*: Table[string, int]     ## "<paper>|<link tag>" -> an anonymous
+                                         ## reviewer's pay, until they claim it
+    seeds*: Table[PaperId, PaperId]      ## committed paper -> its draw seed
+    revealed*: Table[string, string]     ## "<paper>|<link tag>" -> the reviewer's
+                                         ## key, once claimed (after publication)
     histories*: Table[PaperId, string]   ## committed paper -> its review history
                                          ## (archive address of the document)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
@@ -623,6 +628,41 @@ proc recordHistory*(l: var Ledger; paperId: PaperId; address, signer, signature:
     raise newException(LedgerError, "history signature does not verify")
   l.histories[paperId] = address
 
+proc claimText*(paperId: PaperId; tag, key: string): string =
+  "wkb-dag claim\npaper " & paperId & "\ntag " & tag & "\nkey " & key
+
+proc claimReview*(l: var Ledger; paperId: PaperId; tag, key, proof, signature: string) =
+  ## A reviewer of a published paper claims their pseudonym: `proof` shows
+  ## the link tag comes from the ring key `key` declared, `signature` that
+  ## `key` itself makes the claim. Pays the held share to `key` and records
+  ## who the reviewer was. Refused before publication, for a tag that holds
+  ## nothing, or twice.
+  let slot = paperId & "|" & tag
+  if not l.isCommitted(paperId):
+    raise newException(LedgerError, "pseudonyms are claimed once the paper is published")
+  if not l.heldReviews.hasKey(slot):
+    raise newException(LedgerError, "nothing held for this pseudonym on this paper")
+  if not l.declarations.hasKey(key) or l.declarations[key].ring.len == 0:
+    raise newException(LedgerError, "the claiming key has no declared ring key")
+  if not verify(key, claimText(paperId, tag, key), signature):
+    raise newException(LedgerError, "claim signature does not verify")
+  var ok = false
+  try:
+    ok = verifyTag(parseRingKey(l.declarations[key].ring), parseTag(tag),
+                   l.seeds.getOrDefault(paperId), claimText(paperId, tag, key), proof)
+  except RingError:
+    ok = false
+  if not ok: raise newException(LedgerError, "the pseudonym is not this key's")
+  l.balances[key] = l.balances.getOrDefault(key, 0) + l.heldReviews[slot]
+  l.heldReviews.del slot
+  l.revealed[slot] = key
+
+proc signClaim*(id: Identity; paperId, seed: PaperId; tag: string):
+    tuple[proof, signature: string] =
+  ## The claim of our pseudonym `tag` on a published paper (draw seed `seed`).
+  let ctx = claimText(paperId, tag, id.keyId)
+  (id.proveTag(seed, ctx), id.sign(ctx))
+
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a
   ## committed paper. A coin balance is NOT stake: the faucet gives every
@@ -895,19 +935,38 @@ proc commit*(l: var Ledger; reg: var Registration) =
           l.balances[key] = l.balances.getOrDefault(key, 0) + each
         else:
           l.held[orcid] = l.held.getOrDefault(orcid, 0) + each
-  # reward every completed review, whatever the verdict, of this version and
-  # of the earlier ones a revision answered (one share per reviewer)
+  # pay every completed review, whatever the verdict, of this version and
+  # of the earlier ones a revision answered: one share per reviewer, 20%
+  # more for one who reproduced the results. Paid only now, when the
+  # process has ended: an anonymous reviewer's share is held under their
+  # pseudonym until, the paper published, they claim it (claimReview),
+  # which also reveals who they were.
   var reviewers: seq[string]
+  var weights: seq[int]
   for r in reg.previous & reg.reviews:
-    if r.verdict != rvAbstain and r.reviewerId notin reviewers:
+    if r.verdict == rvAbstain: continue
+    let w = if r.reproduced == "yes": 12 else: 10
+    let k = reviewers.find(r.reviewerId)
+    if k < 0:
       reviewers.add r.reviewerId
+      weights.add w
+    else:
+      weights[k] = max(weights[k], w)
+  var total = 0
+  for w in weights: total += w
   if reviewers.len > 0 and reviewPortion > 0:
-    let rShare = reviewPortion div reviewers.len
-    for r in reviewers:
-      # an anonymous reviewer is paid into the common pool: crediting the
-      # link tag would make a balance nobody can claim without unmasking
-      let payee = if r.startsWith("link:"): reviewPoolId else: r
-      l.balances[payee] = l.balances.getOrDefault(payee, 0) + rShare
+    var paid = 0
+    for i, r in reviewers:
+      let share = reviewPortion * weights[i] div total
+      paid += share
+      if r.startsWith("link:"):
+        let key = p.id & "|" & r
+        l.heldReviews[key] = l.heldReviews.getOrDefault(key, 0) + share
+      else:
+        l.balances[r] = l.balances.getOrDefault(r, 0) + share
+    if reviewPortion - paid > 0:
+      l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + reviewPortion - paid
+  l.seeds[p.id] = reg.seed
   l.papers[p.id] = p
   l.order.add p.id
   for i in 0 ..< l.pending.len:

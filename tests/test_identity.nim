@@ -232,12 +232,31 @@ block:
   l.addReview(p.id, l.signRingReview(reviewers[2], p.id, rvAccept))
   var reg = l.pending[0]
   check "three anonymous accepts commit", l.readyToCommit(reg)
-  let poolBefore = l.balances.getOrDefault(reviewPoolId)
+  let seed = reg.seed
+  let tag0 = reg.reviews[0].reviewerId
   l.commit(reg)
-  check "anonymous reviewers are paid into the pool",
-    l.balances.getOrDefault(reviewPoolId) > poolBefore
+  check "anonymous reviewers' pay is held under their pseudonyms",
+    l.heldReviews.len == 3 and l.heldReviews.getOrDefault(p.id & "|" & tag0) > 0
   check "no balance under a link tag",
     toSeq(l.balances.keys).allIt(not it.startsWith("link:"))
+  # after publication, the reviewer claims the pseudonym: paid, and revealed
+  let before = l.balances.getOrDefault(reviewers[0].keyId)
+  let stranger = people.filterIt(it.keyId notin cands)[0]
+  let (fakeProof, fakeSig) = stranger.signClaim(p.id, seed, tag0)
+  try:
+    l.claimReview(p.id, tag0, stranger.keyId, fakeProof, fakeSig)
+    check "someone else cannot claim the pseudonym", false
+  except LedgerError:
+    check "someone else cannot claim the pseudonym", true
+  let (proof, sig) = reviewers[0].signClaim(p.id, seed, tag0)
+  l.claimReview(p.id, tag0, reviewers[0].keyId, proof, sig)
+  check "the claim pays the reviewer", l.balances[reviewers[0].keyId] > before
+  check "and reveals who reviewed", l.revealed[p.id & "|" & tag0] == reviewers[0].keyId
+  try:
+    l.claimReview(p.id, tag0, reviewers[0].keyId, proof, sig)
+    check "a pseudonym is claimed once", false
+  except LedgerError:
+    check "a pseudonym is claimed once", true
 
 # -- an identity from before ring keys gets one on load -----------------------------
 block:

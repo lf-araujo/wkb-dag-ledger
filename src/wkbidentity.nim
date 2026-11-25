@@ -340,3 +340,7 @@ proc valid*(r: Revocation): bool =
 proc revocationJson*(r: Revocation): string =
   $(%*{"t": "dag-revocation", "key": r.key, "issued": r.issued, "reason": r.reason,
        "sig": r.sig})
+
+proc proveTag*(id: Identity; scope, context: string): string =
+  ## Prove our link tag in `scope` is ours (Chaum-Pedersen; see wkbring).
+  proveTag(id.ringSecret, scope, context)

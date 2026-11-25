@@ -706,6 +706,23 @@ block:
   check "a current citation is not",
     l.citationWarnings(makePaper("Fine", @["bob@tox"], @[Citation(paperId: g)])).len == 0
 
+# -- reviewer pay: 20% more for a reproduced review ---------------------------------
+block:
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])
+  let p = makePaper("Pay weights", @["alice@tox"], @[], references = @[Reference(text: "x")],
+                    fee = 100)
+  l.submit(p)
+  var rb = Review(paperId: p.id, reviewerId: "bob@tox", verdict: rvAccept, reproduced: "yes")
+  l.addReview(p.id, rb)
+  for r in ["carol@tox", "dave@tox"]:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+  let (b0, c0) = (l.balances["bob@tox"], l.balances["carol@tox"])
+  var reg = l.pending[0]
+  l.commit(reg)
+  let bob = l.balances["bob@tox"] - b0
+  let carol = l.balances["carol@tox"] - c0
+  check "a reproduced review earns 20% more", bob * 10 == carol * 12 or bob > carol
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

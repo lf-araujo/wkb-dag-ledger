@@ -268,6 +268,17 @@ reviewed paper exists yet, which everything after can cite.
 Mendeley keep in the .docx (CSL JSON, with the DOI), falling back to DOIs
 and =dag:= ids in the text; wkbenchless takes them from the =.bib=.
 
+*** Reviewers: anonymous during review, revealed after publication
+Anonymity protects the review while it happens: nobody, the authors
+included, should know who is reviewing a paper under review. Once the
+paper is published, the reviews and responses join its record and there
+is nothing left to hide. So reviewers are paid only when the process has
+ended: on commit, each reviewer's share (1.2 shares for one who reproduced
+the results) is held under their pseudonym; their Cartouche then claims it
+with a proof that the pseudonym is theirs, which pays them and puts their
+name on the review. A paper that is never accepted pays no fee, so nobody
+is paid and nobody is revealed.
+
 *** A minimal ledger on each machine
 The full ledger will become enormous: every descriptor, citation edge,
 review, declaration and endorsement across the whole network. A reviewer's
@@ -824,7 +835,7 @@ results follow from the code and data/. That is §4.
 - [X] Reviewer rewards: every completed review is paid (any verdict but abstain), not only acceptances
 - [X] Files of any size: chunks plus a manifest on the archives (=src/wkbfiles.nim=), encrypted per round for co-author drafts, mail carrying address and key, =--max-blob= per archive, =dag-attach= / =dag-fetch= for referenced data. Not yet run
 - [X] Review history on acceptance: a =dag-history= record (signed by an author, once, for a committed paper) points to a plain document with every round's reviewer comments (Word comments with the passage they are on, under the reviewers' pseudonyms and verdicts) and the authors' responses (the response section of each revision); not the history of the text or figures. Cartouche publishes it from the first author's machine on acceptance
-- [ ] Pay reviews unlinkably: anonymous reviewers' share now goes to a common pool (=pool:reviews=); blind tokens to redeem it are still to do
+- [X] Reviewer pay without unmasking anyone during review: reviewers are paid only when the process ends (on commit); an anonymous reviewer's share is held under their pseudonym, and once the paper is published their Cartouche claims it with a Chaum-Pedersen proof that the pseudonym comes from their declared ring key (=dag-claim=), which pays them and records who reviewed. A reproduced review earns 1.2 shares. No blind tokens: identities need hiding only while the paper is under review. Rejected papers pay nobody and reveal nobody
 - [X] Light peers: not needed. The log is public and anyone can replay all of it (an archive, or =dag-pull=) and check every answer; archives cross-check each other (mirrors stop on divergence, Cartouche shows agreement); what stays private (drafts, comments until publication, reviewer identities) is protected by encryption and ring signatures, which proofs against state roots would not add to. Security-sensitive single answers are checked instead: a key is confirmed on every answering archive and on the person's ORCID record
 - [X] Archive peers: full ledger, derived state, published state root (the hash chain over the log)
 - [X] Every candidate gets the paper at once: =dag-submit= stores the reviewers' Word copy (the otd-export .docx) on the archives, and Cartouche downloads it as soon as the candidacy appears, whether or not the reviewer takes it up
