@@ -32,6 +32,13 @@
 ##   dag-citedby <paperId>             -- who cites this paper
 ##   dag-bib <paperId>                 -- generate the BibTeX entry
 ##   dag-sync                          -- request the full ledger from the host
+##   dag-archives [add|remove <url>]   -- the archive peers records are posted to
+##   dag-pull                          -- replace the ledger with an archive's,
+##                                        replayed and checked here
+##
+## Archives: every record this editor makes (genesis, declarations,
+## imports, sign-offs, submissions, reviews, extensions) is also posted to
+## each archive in <data dir>/wkb-dag/archives.txt; see src/wkbarchive.nim.
 ##
 ## Review channel: DAG messages travel over the collab session as their own
 ## message kinds (dag-paper, dag-review, dag-declaration, dag-signoff,
@@ -42,6 +49,7 @@
 import wkbcore
 import wkbdag
 import wkbbib
+import wkbrecords, wkbarchiveclient
 import tox_collab           # requires the collab package: the review channel
 import std/[os, strutils, tables, json, sequtils, times]
 
@@ -49,18 +57,20 @@ var ledger*: Ledger
 var dagReady* = false
 
 # -- wire format -----------------------------------------------------------------
-proc paperJson(p: Paper; extensions = 0): JsonNode =
-  %*{"t": "dag-paper", "id": p.id, "title": p.title, "authors": p.authors,
-     "content": p.content, "extensions": extensions,
-     "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+proc toArchives(record: JsonNode): string =
+  ## Post a record to every configured archive; "" if all took it, else a
+  ## note of which refused or could not be reached.
+  var notes: seq[string]
+  for url in loadArchives():
+    try: discard postRecord(url, record)
+    except ArchiveError as e:
+      notes.add (if e.refused: "refused by " else: "not sent to ") & e.msg
+  if notes.len > 0: " [archives: " & notes.join("; ") & "]" else: ""
 
-proc signoffJson(s: SignOff): JsonNode =
-  %*{"t": "dag-signoff", "paperId": s.paperId, "signer": s.signer,
-     "signature": s.signature}
-
-proc signoffOf(j: JsonNode): SignOff =
-  SignOff(paperId: j["paperId"].getStr(), signer: j["signer"].getStr(),
-          signature: j["signature"].getStr())
+proc publish(record: JsonNode): string =
+  ## A record goes to the collab peers and to the archives.
+  collabBroadcast(record)
+  toArchives(record)
 
 proc ledgerJson(l: Ledger): JsonNode =
   var papers = newJArray()
@@ -73,7 +83,7 @@ proc ledgerJson(l: Ledger): JsonNode =
   for doi, pid in l.genesisDoi: genesis[doi] = newJString(pid)
   var signoffs = newJArray()
   for _, list in l.signoffs:
-    for s in list: signoffs.add signoffJson(s)
+    for s in list: signoffs.add signoffRecord(s)
   var edges = newJArray()
   for e in l.edges:
     edges.add %*{"kind": $e.kind, "target": e.target, "issuers": e.issuers,
@@ -153,7 +163,7 @@ proc onDagSyncRequest(app: var App; j: JsonNode; isHost: bool; reply, relay: Col
   ## A guest asks for the whole ledger: the host answers.
   if isHost and dagReady:
     reply(ledgerJson(ledger))
-    for reg in ledger.pending: reply(paperJson(reg.paper, reg.extensions))
+    for reg in ledger.pending: reply(paperRecord(reg.paper, reg.extensions))
 
 proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
   ## The host's whole ledger: a guest replaces its own with it.
@@ -231,16 +241,11 @@ proc onDagExtend(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
   except KeyError:
     app.msg = "dag: malformed dag-extend message"
 
-proc declarationJson(d: Declaration): JsonNode =
-  %*{"t": "dag-declaration", "orcid": d.orcid, "key": d.key,
-     "issued": d.issued, "ring": d.ring, "sig": d.sig}
-
 proc declareMine(): string =
   ## Record this machine's declaration on the ledger and send it to peers.
   let d = myIdentity.declare(now().format("yyyy-MM-dd"))
   ledger.recordDeclaration(d)
-  collabBroadcast(declarationJson(d))
-  "declared " & d.orcid & " -> " & d.key[0 ..< 20] & "…"
+  "declared " & d.orcid & " -> " & d.key[0 ..< 20] & "…" & publish(declarationRecord(d))
 
 proc onDagDeclaration(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
   ## A peer's "this ORCID iD controls this key": relay it, record it if valid.
@@ -360,14 +365,16 @@ proc bufferPaper(a: App): tuple[paper: Paper; err: string] =
   (makePaper(title, ledger.resolveAuthors(authors), citations,
              content = contentHash(manuscriptText(text))), "")
 
-proc submitBuffer(a: var App): tuple[paper: Paper; err: string] =
+proc submitBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
   ## Submit the current buffer; the error names any missing sign-offs.
-  if not dagReady: return (Paper(), "no ledger (wkbenchless ctl dag-init first)")
-  result = a.bufferPaper()
-  if result.err.len > 0: return
+  if not dagReady: return (Paper(), "no ledger (wkbenchless ctl dag-init first)", "")
+  let (p, err) = a.bufferPaper()
+  result.paper = p
+  result.err = err
+  if err.len > 0: return
   try:
-    ledger.submit(result.paper)
-    collabBroadcast(paperJson(result.paper))   # to the reviewers in the session
+    ledger.submit(p)
+    result.note = publish(paperRecord(p))   # to the reviewers and the archives
   except LedgerError as e:
     result.err = e.msg
 
@@ -383,7 +390,7 @@ proc extend*(app: var App) =
   onPeerJoined(proc(a: var App; send: CollabSend) =
     if dagReady:                      # a new guest gets the ledger and the queue
       send(ledgerJson(ledger))
-      for reg in ledger.pending: send(paperJson(reg.paper, reg.extensions)))
+      for reg in ledger.pending: send(paperRecord(reg.paper, reg.extensions)))
   onCollabStatus(dagStatus)
   registerCtlVerb("dag-identity", "create or show your signing key: [orcid]",
     proc(a: var App; args: seq[string]; body: string): string =
@@ -434,12 +441,13 @@ proc extend*(app: var App) =
           except ValueError:
             return "dag: --draw=K/min takes two numbers, e.g. --draw=9/6"
       dagReady = true
+      var note = toArchives(genesisRecord(ledger))
       if loadMyIdentity():
         try: discard declareMine() except LedgerError: discard
       a.msg = "dag: ledger created, supply=" & $supply & ", " & $ids.len &
               " members" & (if ledger.requireSignatures: ", signed" else: "") &
               (if ledger.byRule: ", reviewers by rule (K=" & $ledger.drawSize &
-                                 ", min " & $ledger.drawMin & ")" else: "")
+                                 ", min " & $ledger.drawMin & ")" else: "") & note
       a.msg)
 
   registerCtlVerb("dag-import", "import a paper by DOI: <doi> <title>",
@@ -447,8 +455,11 @@ proc extend*(app: var App) =
       if not dagReady: return "dag: no ledger (run dag-init first)"
       if args.len < 2: return "usage: dag-import <doi> <title>"
       let authors = if body.len > 0: body.splitLines().filterIt(it.len > 0) else: @["imported"]
-      ledger.importPaper(args[0], args[1].join(" "), authors)
-      a.msg = "dag: imported '" & args[1] & "' (DOI: " & args[0] & ")"
+      let title = args[1 .. ^1].join(" ")
+      if ledger.genesisDoi.hasKey(args[0]): return "dag: already imported: " & args[0]
+      ledger.importPaper(args[0], title, authors)
+      a.msg = "dag: imported '" & title & "' (DOI: " & args[0] & ")" &
+              toArchives(importRecord(args[0], title, authors))
       a.msg)
 
   registerCtlVerb("dag-signoff", "sign off the current buffer as its co-author",
@@ -464,21 +475,21 @@ proc extend*(app: var App) =
       try:
         let s = myIdentity.signSignoff(p.id)
         ledger.recordSignoff(s)
-        collabBroadcast(signoffJson(s))
+        let note = publish(signoffRecord(s))
         let missing = ledger.missingSignoffs(p)
         a.msg = "dag: signed off " & p.id[0 ..< 8] &
                 (if missing.len == 0: " -- all authors signed, ready to submit"
-                 else: " -- " & $missing.len & " author(s) still to sign")
+                 else: " -- " & $missing.len & " author(s) still to sign") & note
         result = a.msg
       except LedgerError as e:
         result = "dag: " & e.msg)
 
   registerCtlVerb("dag-submit", "submit the current org buffer as a paper",
     proc(a: var App; args: seq[string]; body: string): string =
-      let (p, err) = a.submitBuffer()
+      let (p, err, note) = a.submitBuffer()
       if err.len > 0: return "dag: " & err
       a.msg = "dag: submitted '" & p.title & "' (" & $p.citations.len &
-              " citations) -- id=" & p.id[0 ..< 8] &
+              " citations) -- id=" & p.id[0 ..< 8] & note &
               " -- awaiting " & $minReviewers & " reviews"
       p.id)
 
@@ -516,18 +527,14 @@ proc extend*(app: var App) =
           else: Review(paperId: pid, reviewerId: reviewer, verdict: verdict)
         ledger.addReview(pid, review)
         # broadcast the review to collab peers
-        collabBroadcast(%*{"t": "dag-review", "paperId": pid,
-                           "reviewer": review.reviewerId, "verdict": $verdict,
-                           "comment": review.comment,
-                           "signature": review.signature,
-                           "ringSize": review.ringSize})
+        let note = publish(reviewRecord(review))
         # check if ready to commit
         for i in 0 ..< ledger.pending.len:
           if ledger.pending[i].paper.id == pid:
             if ledger.readyToCommit(ledger.pending[i]):
               var reg = ledger.pending[i]
               ledger.commit(reg)
-              a.msg = "dag: committed '" & reg.paper.title & "'"
+              a.msg = "dag: committed '" & reg.paper.title & "'" & note
               # inject the #+DAG_ID: header into the org file
               let text = a.ed.fullText()
               if text.orgHeader("DAG_ID").len == 0:
@@ -535,14 +542,14 @@ proc extend*(app: var App) =
                 a.ed.insertText("#+DAG_ID: " & reg.paper.id & "\n")
               result = "committed"
             elif verdict == rvSendBack:
-              a.msg = "dag: sent back for amendments"
+              a.msg = "dag: sent back for amendments" & note
               result = a.msg
             else:
               a.msg = "dag: review recorded (" & $ledger.pending[i].acceptCount &
-                      "/" & $minReviewers & " accepts)"
+                      "/" & $minReviewers & " accepts)" & note
               result = a.msg
             return
-        result = "dag: review recorded"
+        result = "dag: review recorded" & note
       except LedgerError as e:
         result = "dag: " & e.msg)
 
@@ -613,8 +620,8 @@ proc extend*(app: var App) =
       let pid = ledger.pending[i].paper.id
       try:
         ledger.extendDraw(pid)
-        collabBroadcast(%*{"t": "dag-extend", "paperId": pid})
-        a.msg = "dag: " & $ledger.pending[i].candidates.len & " candidates for " & pid[0 ..< 8]
+        a.msg = "dag: " & $ledger.pending[i].candidates.len & " candidates for " &
+                pid[0 ..< 8] & publish(extendRecord(pid))
         a.msg
       except LedgerError as e:
         "dag: " & e.msg)
@@ -680,7 +687,8 @@ proc extend*(app: var App) =
       if args.len < 1: return "usage: dag-faucet <toId>"
       try:
         ledger.faucet(args[0])
-        a.msg = "dag: faucet gave " & $faucetAmount & " coins to " & args[0]
+        a.msg = "dag: faucet gave " & $faucetAmount & " coins to " & args[0] &
+                toArchives(faucetRecord(args[0]))
         result = a.msg
       except LedgerError as e:
         result = "dag: " & e.msg)
@@ -703,13 +711,64 @@ proc extend*(app: var App) =
       collabBroadcast(%*{"t": "dag-sync-request"})
       "dag: asked the host for its ledger")
 
+  registerCtlVerb("dag-archives", "archive peers: [add <url> | remove <url>]",
+    proc(a: var App; args: seq[string]; body: string): string =
+      var urls = loadArchives()
+      if args.len >= 2:
+        let url = args[1].strip(leading = false, chars = {'/'})
+        case args[0]
+        of "add":
+          if url notin urls: urls.add url
+        of "remove":
+          urls.keepItIf(it != url)
+        else:
+          return "usage: dag-archives [add <url> | remove <url>]"
+        saveArchives(urls)
+      if urls.len == 0: return "dag: no archives (dag-archives add <url>)"
+      var lines: seq[string]
+      for url in urls:
+        try:
+          let st = state(url)
+          lines.add url & "  height " & $st.height & "  root " &
+                    (if st.root.len > 12: st.root[0 ..< 12] else: "(empty)")
+        except ArchiveError as e:
+          lines.add url & "  unreachable: " & e.msg
+      lines.join("\n"))
+
+  registerCtlVerb("dag-pull", "replace the ledger with an archive's (replayed here)",
+    proc(a: var App; args: seq[string]; body: string): string =
+      let urls = loadArchives()
+      if urls.len == 0: return "dag: no archives (dag-archives add <url>)"
+      var errors: seq[string]
+      for url in urls:
+        try:
+          let (l, height, root) = pullLedger(url)
+          ledger = l
+          dagReady = true
+          # do the other archives agree?
+          var disagree: seq[string]
+          for other in urls:
+            if other == url: continue
+            try:
+              let st = state(other)
+              if st.height == height and st.root != root: disagree.add other
+            except ArchiveError: discard
+          a.msg = "dag: pulled " & $height & " records from " & url & " (" &
+                  $ledger.papers.len & " papers, " & $ledger.pending.len & " pending)" &
+                  (if disagree.len > 0: " -- DISAGREES with " & disagree.join(", ")
+                   else: "")
+          return a.msg
+        except ArchiveError as e:
+          errors.add e.msg
+      "dag: no archive could be pulled: " & errors.join("; "))
+
   # commands for interactive use
   defcommand("dag-submit", "Submit this buffer as a paper to the DAG",
              proc(a: var App) =
-    let (p, err) = a.submitBuffer()
+    let (p, err, note) = a.submitBuffer()
     a.msg =
       if err.len > 0: "dag: " & err
-      else: "dag: submitted '" & p.title & "' -- " &
+      else: "dag: submitted '" & p.title & "' -- " & note &
             $p.citations.len & " citations, id=" & p.id[0 ..< 8])
   defcommand("dag-status", "Show the DAG ledger status",
              proc(a: var App) =

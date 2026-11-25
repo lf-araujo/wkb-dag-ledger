@@ -662,11 +662,12 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [6/17]
+* Tasks: workflow alignment [7/18]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
-- [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
-- [ ] Candidacy query: a light peer finds the candidate sets it is in and fetches those papers at once
+- [X] Archive peer, first version (=src/wkbarchive.nim=): an append-only log of records, each checked by replaying it into the ledger (=src/wkbrecords.nim=); a hash-chain state root; blobs by BLAKE2b-256; a sealed mailbox with expiry and signed deletion; =--follow= mirrors another archive and stops on divergence. Plain HTTP behind a TLS proxy. Client: =src/wkbarchiveclient.nim=; the editor posts every record to the archives in =archives.txt= (=dag-archives=) and can rebuild its ledger from one (=dag-pull=). Tests for records and replay written, not yet run
+- [-] Candidacy query: =GET /candidacies?key== answers with each paper, its seed, candidates and ring, enough to ring-sign without the full ledger; still to do: clients (editor inbox, Cartouche) fetching those papers at once
+- [ ] Archives agreeing on one order: today one archive takes posts and others =--follow= it; several independent archives taking posts would need an ordering rule
 - [ ] Inbox: request count on the status circle, inbox picker, ctl verbs
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
 - [X] Sign-off: the paper id covers a content hash of the manuscript text; each co-author signs that id (=dag-signoff=, or Cartouche's "Sign off" on return); on a =--signed= ledger =submit= refuses until every author has signed this exact version. Tests written, not yet run

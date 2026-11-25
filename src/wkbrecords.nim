@@ -1,0 +1,190 @@
+## wkbrecords.nim -- ledger records as JSON, and replaying them.
+##
+## The ledger is the result of applying an ordered log of records:
+## genesis first, then declarations, imports, sign-offs, submissions,
+## reviews, draw extensions. The same JSON travels between editors in a
+## collab session and is what an archive peer stores, so any peer that
+## replays an archive's log gets the archive's ledger, and two archives
+## agree exactly when their state roots (a hash chain over the log) do.
+##
+## `applyRecord` is the single place that turns a record into ledger
+## changes; it raises LedgerError for anything the ledger would refuse,
+## and for malformed records.
+
+import std/[json, sequtils, strutils, tables]
+import wkbdag, wkbsodium
+
+const
+  rkGenesis* = "dag-genesis"
+  rkDeclaration* = "dag-declaration"
+  rkImport* = "dag-import"
+  rkFaucet* = "dag-faucet"
+  rkSignoff* = "dag-signoff"
+  rkPaper* = "dag-paper"
+  rkReview* = "dag-review"
+  rkExtend* = "dag-extend"
+  recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
+                  rkPaper, rkReview, rkExtend]
+
+# -- hashes --------------------------------------------------------------------
+
+proc blake2b256*(data: string): string =
+  ## BLAKE2b-256 of `data`, hex: blob addresses and the state root.
+  ensureSodium()
+  var h: array[32, byte]
+  if crypto_generichash(addr h[0], csize_t(32), data.bytesPtr, data.len.culonglong,
+                        nil, 0) != 0:
+    raise newException(LibraryError, "hash failed")
+  for b in h: result.add b.toHex(2).toLowerAscii
+
+proc nextRoot*(root, record: string): string =
+  ## The state root after appending `record` (its exact stored text).
+  blake2b256(root & "\n" & record)
+
+const emptyRoot* = ""
+
+# -- encoding ------------------------------------------------------------------
+
+proc genesisRecord*(l: Ledger): JsonNode =
+  %*{"t": rkGenesis, "supply": l.supply, "founders": l.founders,
+     "requireSignatures": l.requireSignatures, "byRule": l.byRule,
+     "drawSize": l.drawSize, "drawMin": l.drawMin}
+
+proc declarationRecord*(d: Declaration): JsonNode =
+  %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
+     "ring": d.ring, "sig": d.sig}
+
+proc importRecord*(doi, title: string; authors: seq[string]): JsonNode =
+  %*{"t": rkImport, "doi": doi, "title": title, "authors": authors}
+
+proc faucetRecord*(toId: string): JsonNode =
+  %*{"t": rkFaucet, "to": toId}
+
+proc signoffRecord*(s: SignOff): JsonNode =
+  %*{"t": rkSignoff, "paperId": s.paperId, "signer": s.signer,
+     "signature": s.signature}
+
+proc paperRecord*(p: Paper; extensions = 0): JsonNode =
+  %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
+     "content": p.content, "extensions": extensions,
+     "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+
+proc reviewRecord*(r: Review): JsonNode =
+  %*{"t": rkReview, "paperId": r.paperId, "reviewer": r.reviewerId,
+     "verdict": $r.verdict, "comment": r.comment, "signature": r.signature,
+     "ringSize": r.ringSize}
+
+proc extendRecord*(paperId: PaperId): JsonNode =
+  %*{"t": rkExtend, "paperId": paperId}
+
+# -- decoding ------------------------------------------------------------------
+
+proc str(j: JsonNode; key: string): string =
+  ## A required string field; LedgerError if missing or not a string.
+  if j.kind != JObject or not j.hasKey(key) or j[key].kind != JString:
+    raise newException(LedgerError, "record lacks '" & key & "'")
+  j[key].getStr
+
+proc strs(j: JsonNode; key: string): seq[string] =
+  if j.kind != JObject or not j.hasKey(key) or j[key].kind != JArray:
+    raise newException(LedgerError, "record lacks '" & key & "'")
+  j[key].getElems.mapIt(it.getStr)
+
+proc declarationOf*(j: JsonNode): Declaration =
+  Declaration(orcid: j.str("orcid"), key: j.str("key"), issued: j.str("issued"),
+              ring: j{"ring"}.getStr, sig: j.str("sig"))
+
+proc signoffOf*(j: JsonNode): SignOff =
+  SignOff(paperId: j.str("paperId"), signer: j.str("signer"),
+          signature: j.str("signature"))
+
+proc paperOf*(j: JsonNode): Paper =
+  ## The paper a record describes, with its id recomputed from the content:
+  ## a record whose id does not match is refused.
+  var citations: seq[Citation]
+  if j{"citations"}.isNil or j["citations"].kind != JArray:
+    raise newException(LedgerError, "record lacks 'citations'")
+  for c in j["citations"]:
+    citations.add Citation(paperId: c.str("paperId"), doi: c{"doi"}.getStr)
+  result = makePaper(j.str("title"), j.strs("authors"), citations,
+                     content = j{"content"}.getStr)
+  if j{"id"}.getStr.len > 0 and j["id"].getStr != result.id:
+    raise newException(LedgerError, "paper id does not match its content")
+
+proc reviewOf*(j: JsonNode): Review =
+  let verdict =
+    try: parseEnum[ReviewVerdict](j.str("verdict"))
+    except ValueError: raise newException(LedgerError, "unknown verdict")
+  Review(paperId: j.str("paperId"), reviewerId: j.str("reviewer"),
+         verdict: verdict, comment: j{"comment"}.getStr,
+         signature: j{"signature"}.getStr, ringSize: j{"ringSize"}.getInt)
+
+# -- applying ------------------------------------------------------------------
+
+proc commitIfReady(l: var Ledger; paperId: PaperId): bool =
+  for i in 0 ..< l.pending.len:
+    if l.pending[i].paper.id == paperId:
+      if l.readyToCommit(l.pending[i]):
+        var reg = l.pending[i]
+        l.commit(reg)
+        return true
+      return false
+
+proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
+  ## Apply one record to `l`; returns what happened, in a few words.
+  ## Genesis must come first and only first. Raises LedgerError if the
+  ## record is malformed or the ledger refuses it (`l` is then unchanged
+  ## for every kind except a review whose commit fails, which cannot
+  ## happen: commit is attempted only when ready).
+  let kind = j.str("t")
+  if first != (kind == rkGenesis):
+    raise newException(LedgerError,
+      if first: "the log must start with genesis" else: "genesis only once")
+  case kind
+  of rkGenesis:
+    var g = newLedger(j{"supply"}.getInt, j.strs("founders"))
+    g.requireSignatures = j{"requireSignatures"}.getBool
+    g.byRule = j{"byRule"}.getBool
+    g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
+    g.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
+    l = g
+    "genesis: " & $g.founders.len & " founders"
+  of rkDeclaration:
+    let d = declarationOf(j)
+    l.recordDeclaration(d)
+    "declaration " & d.orcid
+  of rkImport:
+    let doi = j.str("doi")
+    if l.genesisDoi.hasKey(doi):
+      raise newException(LedgerError, "already imported: " & doi)
+    l.importPaper(doi, j.str("title"), j.strs("authors"))
+    "import " & doi
+  of rkFaucet:
+    let to = j.str("to")
+    l.faucet(to)
+    "faucet " & to
+  of rkSignoff:
+    let s = signoffOf(j)
+    l.recordSignoff(s)
+    "sign-off on " & s.paperId
+  of rkPaper:
+    let p = paperOf(j)
+    l.submit(p)
+    "submitted " & p.id
+  of rkReview:
+    let r = reviewOf(j)
+    l.addReview(r.paperId, r)
+    if l.commitIfReady(r.paperId): "committed " & r.paperId
+    else: "review of " & r.paperId
+  of rkExtend:
+    let pid = j.str("paperId")
+    l.extendDraw(pid)
+    "extended draw of " & pid
+  else:
+    raise newException(LedgerError, "unknown record kind: " & kind)
+
+proc replay*(records: openArray[JsonNode]): Ledger =
+  ## The ledger a log describes. Raises LedgerError at the first record
+  ## that does not apply.
+  for i, j in records:
+    discard result.applyRecord(j, first = i == 0)
