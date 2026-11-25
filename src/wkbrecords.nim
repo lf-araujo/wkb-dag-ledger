@@ -30,9 +30,10 @@ const
   rkClaim* = "dag-claim"
   rkWithdraw* = "dag-withdraw"
   rkTransfer* = "dag-transfer"
+  rkStand* = "dag-stand"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer]
+                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -61,7 +62,9 @@ proc genesisRecord*(l: Ledger): JsonNode =
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
      "trustFloor": l.trustFloor, "funders": l.funders, "funderQuorum": l.funderQuorum,
-     "funderAllocation": l.balances.getOrDefault(treasuryId) div coinUnit}
+     "funderAllocation": l.balances.getOrDefault(treasuryId) div coinUnit,
+     "councilSeats": l.councilSeats, "councilQuorum": l.councilQuorum,
+     "councilYears": l.councilYears, "councilFrom": l.councilFrom}
 
 proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
@@ -127,6 +130,11 @@ proc transferRecord*(fromId, toId: string; amount, seq: int;
     sigs.add %*{"signer": signer, "signature": signature}
   %*{"t": rkTransfer, "from": fromId, "to": toId, "amount": amount, "seq": seq,
      "signatures": sigs}
+
+proc standRecord*(id: Identity; term: int): JsonNode =
+  ## Offer to serve on the treasury council for a coming term.
+  %*{"t": rkStand, "key": id.keyId, "term": term,
+     "signature": id.sign(standText(id.keyId, term))}
 
 proc withdrawRecord*(id: Identity; paperId: PaperId): JsonNode =
   ## An author takes a paper out of review.
@@ -218,6 +226,11 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
   if first != (kind == rkGenesis):
     raise newException(LedgerError,
       if first: "the log must start with genesis" else: "genesis only once")
+  # the time the ordering archive stamped on the record (never backwards)
+  if not first and j.kind == JObject and j.hasKey("at"):
+    let at = j["at"].getBiggestInt(0)
+    if at < l.now: raise newException(LedgerError, "record time goes backwards")
+    l.now = at
   case kind
   of rkGenesis:
     var g = newLedger(j{"supply"}.getInt, j.strs("founders"),
@@ -229,6 +242,12 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     g.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
     g.fieldMin = j{"fieldMin"}.getInt(defaultFieldMin)
     g.trustFloor = j{"trustFloor"}.getBiggestInt(0)
+    g.councilSeats = j{"councilSeats"}.getInt(defaultCouncilSeats)
+    g.councilQuorum = j{"councilQuorum"}.getInt(defaultCouncilQuorum)
+    g.councilYears = j{"councilYears"}.getInt(defaultCouncilYears)
+    g.councilFrom = j{"councilFrom"}.getInt(defaultCouncilFrom)
+    g.genesisAt = j{"at"}.getBiggestInt(0)
+    g.now = g.genesisAt
     l = g
     "genesis: " & $g.founders.len & " founders"
   of rkDeclaration:
@@ -274,6 +293,11 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
       sigs.add (x{"signer"}.getStr, x{"signature"}.getStr)
     l.signedTransfer(fromId, toId, amount, j{"seq"}.getInt, sigs)
     "transferred " & formatCoins(amount) & " from " & fromId & " to " & toId
+  of rkStand:
+    let key = j.str("key")
+    let term = j{"term"}.getInt
+    l.stand(key, term, j.str("signature"))
+    key & " stands for the council of term " & $term
   of rkWithdraw:
     let pid = j.str("paperId")
     l.withdraw(pid, j.str("signer"), j.str("signature"))

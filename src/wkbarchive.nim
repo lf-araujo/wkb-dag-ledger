@@ -113,7 +113,11 @@ proc load(a: Archive) =
 
 proc append(a: Archive; j: JsonNode): string =
   ## Apply and store one record; returns what happened. Raises LedgerError
-  ## if the ledger refuses it (nothing is stored then).
+  ## if the ledger refuses it (nothing is stored then). The archive that
+  ## orders the log stamps each record with the time it took it ("at",
+  ## never earlier than the previous one); a mirror keeps the stamp.
+  if j.kind == JObject and not j.hasKey("at"):
+    j["at"] = %max(a.ledger.now, int64(epochTime()))
   let line = $j
   var l = a.ledger
   result = l.applyRecord(j, first = a.log.len == 0)

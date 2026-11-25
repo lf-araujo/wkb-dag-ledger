@@ -311,6 +311,21 @@ its own key; from the treasury by at least a quorum of the funders' keys,
 each signing the same transfer (collected among them before posting);
 numbered per account so a transfer cannot be replayed.
 
+/Outliving the funder: the treasury council./ While the DAG is young the
+funders' keys hold the treasury. Once it is mature (500 reviewed papers
+accepted before a term begins) a council does: the 25 most cited authors
+of the last 10 years among those who stood for the term (a signed
+=dag-stand=, for a coming term only), a spend needing 9 of them. Citations
+count accepted papers citing reviewed papers; self-citations (citing paper
+shares an author) do not count; imported works do not count. Terms are
+years from genesis, and a term's council is fixed at its start, so the
+signers never change while a spend is being signed; someone inactive
+simply does not stand again. If too few stand to reach the quorum, the
+funders keep the treasury. All numbers are genesis parameters. Time comes
+from the ordering archive, which stamps each record ("at", never
+backwards); replaying peers use the stamps, so all compute the same
+council. A legal body (foundation) off the ledger is still advisable.
+
 /Planned: selling coins./ Coins buy fees, so they are worth what a fee is
 worth. The treasury sells coins to institutions and, once that role
 exists, to funding agencies, who buy fees for their authors -- payment off

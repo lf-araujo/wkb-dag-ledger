@@ -80,6 +80,20 @@ block:
     back.funderQuorum == 2 and
     back.balances.getOrDefault(treasuryId) == 300 * coinUnit and back.supply == g.supply
 
+# -- record times: the genesis time starts the clock, time never goes backwards -----
+block:
+  let a = newIdentity("0000-0002-1825-0097")
+  var gj = genesisRecord(newLedger(100, @[a.keyId]))
+  gj["at"] = %5000
+  var l = replay(@[gj])
+  check "genesis time recorded", l.genesisAt == 5000 and l.now == 5000
+  var d = declarationRecord(a.declare("2026-11-25"))
+  d["at"] = %4000
+  check "a record earlier than the last is refused", l.refused(d)
+  d["at"] = %6000
+  discard l.applyRecord(d, false)
+  check "time advances", l.now == 6000
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

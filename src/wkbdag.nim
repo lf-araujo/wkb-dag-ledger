@@ -44,6 +44,11 @@ const
   faucetAmount* = 5 * coinUnit ## 5 coins given to a new identity (once)
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
+  defaultCouncilSeats* = 25
+  defaultCouncilQuorum* = 9
+  defaultCouncilYears* = 10
+  defaultCouncilFrom* = 500              ## reviewed papers: the network is mature
+  yearSeconds* = 31_557_600'i64          ## 365.25 days
   defaultFieldMin* = 3 * defaultDrawSize ## FIELD_MIN: a field's own pool, after
                                          ## conflicts, needed to draw from it alone
   trustUnit* = 1_000_000_000_000_000'i64 ## all the trust there is (IDEBT's 1.0)
@@ -205,6 +210,15 @@ type
     funders*: seq[string]                ## the DAG funder's keys: together control the
                                          ## treasury
     funderQuorum*: int                   ## how many of them must sign a spend
+    now*: int64                          ## time of the latest record (seconds; the
+                                         ## ordering archive stamps each record)
+    genesisAt*: int64                    ## time of the genesis record
+    committedAt*: Table[PaperId, int64]  ## when each paper was accepted
+    stands*: Table[int, seq[string]]     ## term -> keys willing to serve on the council
+    councilSeats*: int                   ## treasury council: seats
+    councilQuorum*: int                  ## ... signatures needed for a spend
+    councilYears*: int                   ## ... citation window, in years
+    councilFrom*: int                    ## ... reviewed papers before it takes over
     transferSeq*: Table[string, int]     ## per account: transfers made (replay guard)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
@@ -1053,6 +1067,7 @@ proc commit*(l: var Ledger; reg: var Registration) =
     if reviewPortion - paid > 0:
       l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + reviewPortion - paid
   l.seeds[p.id] = reg.seed
+  l.committedAt[p.id] = l.now
   l.papers[p.id] = p
   l.order.add p.id
   for i in 0 ..< l.pending.len:
@@ -1078,6 +1093,10 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[];
   ## genesis, on top of that supply. Balances are kept in micro-coins.
   result.supply = (initialSupply + funderAllocation) * coinUnit
   result.funders = funders
+  result.councilSeats = defaultCouncilSeats
+  result.councilQuorum = defaultCouncilQuorum
+  result.councilYears = defaultCouncilYears
+  result.councilFrom = defaultCouncilFrom
   result.funderQuorum =
     if funderQuorum > 0: min(funderQuorum, max(1, funders.len))
     else: funders.len div 2 + 1
@@ -1213,6 +1232,79 @@ proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
 
 # -- status edges: retraction, new version, correction, concern -------------
 
+# -- the treasury council: the most cited authors, once the network is mature ------
+# The treasury must outlive its funder. While the DAG is young its funders
+# sign for it; once enough papers have been reviewed, a council does: the
+# `councilSeats` most cited authors of the last `councilYears` years among
+# those who stood for the term, a spend needing `councilQuorum` of them.
+# Terms are years from genesis; a term's council is fixed at its start from
+# the ledger as it was then (papers accepted, and stands posted, before it),
+# so the signer set never changes while a spend is being signed.
+
+proc termOf*(l: Ledger; t: int64): int =
+  if l.genesisAt == 0 or t < l.genesisAt: 0 else: int((t - l.genesisAt) div yearSeconds)
+
+proc termStart*(l: Ledger; term: int): int64 = l.genesisAt + int64(term) * yearSeconds
+
+proc standText*(key: string; term: int): string =
+  "wkb-dag stand\nkey " & key & "\nterm " & $term
+
+proc stand*(l: var Ledger; key: string; term: int; signature: string) =
+  ## A key offers to serve on the treasury council for `term` (a coming
+  ## term: stands for the current one would change a fixed council).
+  if term <= l.termOf(l.now):
+    raise newException(LedgerError, "one stands for a coming term (the current is " &
+                       $l.termOf(l.now) & ")")
+  if not l.declarations.hasKey(key) or l.isRevoked(key):
+    raise newException(LedgerError, "only a declared key can stand")
+  if not verify(key, standText(key, term), signature):
+    raise newException(LedgerError, "stand signature does not verify")
+  var list = l.stands.getOrDefault(term)
+  if key notin list: list.add key
+  l.stands[term] = list
+
+proc citationCounts*(l: Ledger; fromT, toT: int64): Table[string, int] =
+  ## Citations received in [fromT, toT): each paper accepted then cites
+  ## reviewed papers; every author of a cited paper scores one, unless they
+  ## also wrote the citing paper (self-citations do not count).
+  for pid, at in l.committedAt:
+    if at < fromT or at >= toT: continue
+    let citing = l.papers[pid]
+    for e in l.edgesOf(citing):
+      let cited = l.papers[e]
+      if cited.imported: continue
+      for a in cited.authors:
+        if a notin citing.authors:
+          result[a] = result.getOrDefault(a) + 1
+
+proc councilFor*(l: Ledger; term: int): seq[string] =
+  ## The council of `term`: of those who stood for it (declared, unrevoked),
+  ## the most cited over the window before the term began; ties by key.
+  let start = l.termStart(term)
+  let counts = l.citationCounts(start - int64(l.councilYears) * yearSeconds, start)
+  var ranked: seq[(int, string)]
+  for k in l.stands.getOrDefault(term):
+    if l.isRevoked(k): continue
+    let c = counts.getOrDefault(k)
+    if c > 0: ranked.add (-c, k)
+  ranked.sort()
+  for (_, k) in ranked[0 ..< min(ranked.len, l.councilSeats)]: result.add k
+
+proc reviewedBefore(l: Ledger; t: int64): int =
+  for pid, at in l.committedAt:
+    if at < t and not l.papers[pid].imported: inc result
+
+proc treasurySigners*(l: Ledger): tuple[keys: seq[string]; quorum: int; council: bool] =
+  ## Who may sign for the treasury now: the council of the current term once
+  ## the network is mature (and the council can reach its quorum), else the
+  ## funders.
+  let term = l.termOf(l.now)
+  if l.genesisAt > 0 and l.reviewedBefore(l.termStart(term)) >= l.councilFrom:
+    let c = l.councilFor(term)
+    if c.len >= l.councilQuorum and l.councilQuorum > 0:
+      return (c, l.councilQuorum, true)
+  (l.funders, max(1, l.funderQuorum), false)
+
 proc signedTransfer*(l: var Ledger; fromId, toId: string; amount, seq: int;
                      signatures: openArray[(string, string)]) =
   ## A transfer as a ledger record, numbered so it cannot be replayed (`seq`
@@ -1225,19 +1317,21 @@ proc signedTransfer*(l: var Ledger; fromId, toId: string; amount, seq: int;
     raise newException(LedgerError, "transfer number " & $seq & " is not the next (" &
                        $(l.transferSeq.getOrDefault(fromId) + 1) & ")")
   let text = transferText(fromId, toId, amount, seq)
+  let (signers, quorum, council) = l.treasurySigners()
   var valid: seq[string]
   for (signer, signature) in signatures:
-    let allowed = if fromId == treasuryId: signer in l.funders else: signer == fromId
+    let allowed = if fromId == treasuryId: signer in signers else: signer == fromId
     if allowed and signer notin valid and not l.isRevoked(signer) and
        verify(signer, text, signature):
       valid.add signer
-  let needed = if fromId == treasuryId: max(1, l.funderQuorum) else: 1
-  if fromId == treasuryId and l.funders.len == 0:
+  let needed = if fromId == treasuryId: quorum else: 1
+  if fromId == treasuryId and signers.len == 0:
     raise newException(LedgerError, "this ledger has no DAG funder to spend the treasury")
   if valid.len < needed:
     raise newException(LedgerError,
       (if fromId == treasuryId:
-         "the treasury needs " & $needed & " of the funders' " & $l.funders.len &
+         "the treasury needs " & $needed & " of the " &
+         (if council: "council's " else: "funders' ") & $signers.len &
          " signatures, " & $valid.len & " valid"
        else: "a transfer must be signed by the account's own key"))
   l.transfer(fromId, toId, amount)

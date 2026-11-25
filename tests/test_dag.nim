@@ -866,6 +866,63 @@ block:
                    [(buyer.keyId, buyer.signTransfer(buyer.keyId, "bob@tox", coinUnit, 1))])
   check "a key transfers its own coins", l.balances[buyer.keyId] == amount - coinUnit
 
+# -- the treasury council: most cited authors who stood, once the DAG is mature ------
+block:
+  let f = newIdentity("0000-0002-1825-0097")
+  let a1 = newIdentity("0000-0002-1694-233X")
+  let a2 = newIdentity("0000-0001-5109-3700")
+  let a3 = newIdentity("0000-0002-9079-593X")
+  var l = newLedger(300, @[a1.keyId, a2.keyId, a3.keyId, "bob@tox", "carol@tox", "dave@tox"],
+                    @[f.keyId], 100)
+  for x in [a1, a2, a3]: l.recordDeclaration(x.declare("2026-11-25"))
+  l.councilSeats = 2
+  l.councilQuorum = 1
+  l.councilFrom = 2
+  l.genesisAt = 1000
+  l.now = 1000
+  proc accept(l: var Ledger; p: Paper) =
+    l.submit(p)
+    for r in ["bob@tox", "carol@tox", "dave@tox"]:
+      l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+    var reg = l.pending[0]
+    l.commit(reg)
+  let p1 = makePaper("One", @[a1.keyId], @[], references = @[Reference(text: "x")])
+  l.accept(p1)
+  let p2 = makePaper("Two", @[a2.keyId], @[Citation(paperId: p1.id)])
+  l.accept(p2)
+  let p3 = makePaper("Three", @[a3.keyId, a1.keyId],
+                     @[Citation(paperId: p1.id), Citation(paperId: p2.id)])
+  l.accept(p3)                        # a1 citing p1 here is a self-citation
+  try:
+    l.stand(a1.keyId, 0, a1.sign(standText(a1.keyId, 0)))
+    check "one cannot stand for the current term", false
+  except LedgerError:
+    check "one cannot stand for the current term", true
+  for x in [a1, a2, a3]: l.stand(x.keyId, 1, x.sign(standText(x.keyId, 1)))
+  check "during term 0 the funders hold the treasury", not l.treasurySigners().council
+  let counts = l.citationCounts(0, 10_000)
+  check "self-citations do not count", counts.getOrDefault(a1.keyId) == 1 and
+    counts.getOrDefault(a2.keyId) == 1
+  l.now = l.termStart(1) + 5
+  let (keys, quorum, council) = l.treasurySigners()
+  check "from term 1 the council holds it", council and quorum == 1 and
+    keys.len == 2 and a3.keyId notin keys
+  let amt = coinUnit
+  try:
+    l.signedTransfer(treasuryId, "bob@tox", amt, 1,
+                     [(f.keyId, f.signTransfer(treasuryId, "bob@tox", amt, 1))])
+    check "the funder no longer spends it", false
+  except LedgerError:
+    check "the funder no longer spends it", true
+  l.signedTransfer(treasuryId, "bob@tox", amt, 1,
+                   [(a2.keyId, a2.signTransfer(treasuryId, "bob@tox", amt, 1))])
+  check "a council quorum spends it", true
+  # an immature network keeps the funders even in later terms
+  var y = newLedger(60, @["bob@tox"], @[f.keyId], 10)
+  y.genesisAt = 1000
+  y.now = y.termStart(3)
+  check "too few reviewed papers: still the funders", not y.treasurySigners().council
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1
