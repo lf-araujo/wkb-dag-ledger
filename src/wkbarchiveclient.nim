@@ -116,6 +116,12 @@ proc lookupCitation*(archive: string; doi = ""; dagid = ""): tuple[paperId: stri
     (j["paperId"].getStr, j{"reviewed"}.getBool)
   except ArchiveError: ("", false)
 
+proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committed: bool] =
+  ## The review records of a paper on this archive, and whether it is
+  ## committed.
+  let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
+  (j["reviews"].getElems, j{"committed"}.getBool)
+
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
   for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:

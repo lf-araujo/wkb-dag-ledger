@@ -38,6 +38,8 @@
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
 ##   GET    /lookup?doi=DOI | ?dagid=ID  the committed paper a citation names
+##   GET    /reviews?paper=ID            the review records of a paper (pending
+##                                       or committed), from the log
 ##   PUT    /blobs/HASH                  store bytes whose BLAKE2b-256 is HASH
 ##   GET    /blobs/HASH                  the bytes (application/octet-stream)
 ##   HEAD   /blobs/HASH                  200 if held, 404 if not
@@ -246,6 +248,16 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
                                         "result": what})
       else:
         await req.errorReply(Http405, "GET or POST")
+    of "reviews":
+      let pid = req.queryParam("paper")
+      var reviews = newJArray()
+      var committed = a.ledger.isCommitted(pid)
+      for line in a.log:
+        if "\"dag-review\"" notin line or pid notin line: continue
+        let j = parseJson(line)
+        if j{"t"}.getStr == rkReview and j{"paperId"}.getStr == pid: reviews.add j
+      await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
+                                      "reviews": reviews})
     of "lookup":
       let doi = req.queryParam("doi").toLowerAscii
       let dagid = req.queryParam("dagid")
