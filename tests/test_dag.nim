@@ -322,11 +322,6 @@ block:
   l.addReview(p.id, Review(paperId: p.id, reviewerId: "bob@tox", verdict: rvAccept))
   check "staked reviewer accepted", true
 
-if fails > 0:
-  echo $fails, " FAILURES"
-  quit 1
-echo "all ok"
-
 # -- blind copy: strips identifying sections ------------------------------------
 block:
   let paper = """#+TITLE: A Great Paper
@@ -412,6 +407,68 @@ block:
   var reg = l.pending[0]
   check "send-back doesn't count as accept", not l.readyToCommit(reg)
   check "accept count is 2", reg.acceptCount() == 2
+
+# -- reviewer assignment by rule --------------------------------------------------
+block:
+  var members: seq[string]
+  for i in 1 .. 12: members.add "m" & $i & "@tox"
+  var l = newLedger(1200, members)
+  l.byRule = true
+  l.drawSize = 4
+  l.drawMin = 5
+  l.importPaper("10.8/genesis", "G8", @["elder@tox"])
+  let cites = @[Citation(paperId: l.genesisDoi["10.8/genesis"])]
+  # m1 and m2 co-authored a committed paper: m2 is in conflict with m1's work
+  let joint = makePaper("Joint", @["m1@tox", "m2@tox"], cites, fee = 0)
+  l.papers[joint.id] = joint
+  l.order.add joint.id
+
+  let p = makePaper("Ruled", @["m1@tox"], cites)
+  l.submit(p)
+  let reg = l.pending[0]
+  check "draw takes K candidates", reg.candidates.len == 4
+  check "no author among candidates", "m1@tox" notin reg.candidates
+  check "no co-author among candidates", "m2@tox" notin reg.candidates
+  check "draw is reproducible", l.verifyDraw(reg)
+  check "same paper, same draw",
+    l.drawOrder(p, p.id, reg.height)[0 ..< 4] == reg.candidates
+  let q = makePaper("Ruled, other", @["m1@tox"], cites)
+  check "another paper, another order",
+    l.drawOrder(q, q.id, reg.height) != l.drawOrder(p, p.id, reg.height)
+
+  var outsider = ""
+  for m in members:
+    if m notin reg.candidates and m notin ["m1@tox", "m2@tox"]:
+      outsider = m; break
+  try:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: outsider, verdict: rvAccept))
+    check "non-candidate cannot review", false
+  except LedgerError:
+    check "non-candidate cannot review", true
+  l.addReview(p.id, Review(paperId: p.id, reviewerId: reg.candidates[0], verdict: rvAccept))
+  check "candidate can review", l.pending[0].reviews.len == 1
+
+  l.extendDraw(p.id)
+  check "extension adds K more", l.pending[0].candidates.len == 8
+  check "extension keeps the first draw", l.pending[0].candidates[0 ..< 4] == reg.candidates
+  check "extended draw verifies", l.verifyDraw(l.pending[0])
+  var forged = l.pending[0]
+  forged.candidates[0] = outsider
+  check "a swapped candidate fails verification", not l.verifyDraw(forged)
+
+block:
+  var l = newLedger(300, @["a@tox", "b@tox", "c@tox"])
+  l.byRule = true
+  l.importPaper("10.9/genesis", "G9", @["elder@tox"])
+  let p = makePaper("Too early", @["a@tox"],
+                    @[Citation(paperId: l.genesisDoi["10.9/genesis"])])
+  l.submit(p)
+  check "small pool: paper waits undrawn", l.candidatesOf(p.id).len == 0
+  try:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: "b@tox", verdict: rvAccept))
+    check "no reviews while waiting", false
+  except LedgerError:
+    check "no reviews while waiting", true
 
 if fails > 0:
   echo $fails, " FAILURES"

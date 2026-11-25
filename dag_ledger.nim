@@ -8,10 +8,15 @@
 ## Ctl verbs:
 ##   dag-identity [orcid]             -- create (with an ORCID iD) or show your
 ##                                       signing key, and declare it on the ledger
-##   dag-init <supply> <id1,id2,...> [--signed]
+##   dag-init <supply> <id1,id2,...> [--signed] [--rule] [--draw=K/min]
 ##                                     -- create a ledger with founding members
 ##                                        ("me" = your key); --signed requires
-##                                        signed reviews
+##                                        signed reviews and sign-offs; --rule
+##                                        draws K reviewer candidates per paper
+##                                        (waiting below min)
+##   dag-candidates <paperId>          -- the candidate set of a pending paper,
+##                                        verified against the ledger
+##   dag-extend <paperId>              -- draw K more candidates
 ##   dag-import <doi> <title>          -- import a traditional paper by DOI
 ##   dag-signoff                      -- sign off the current org buffer as its
 ##                                       co-author (the paper id it would submit as)
@@ -29,7 +34,7 @@
 ##
 ## Review channel: DAG messages travel over the collab session as their own
 ## message kinds (dag-paper, dag-review, dag-declaration, dag-signoff,
-## dag-sync-request, dag-ledger),
+## dag-extend, dag-sync-request, dag-ledger),
 ## registered with tox_collab's channel API, which knows nothing about them.
 ## The host relays papers and reviews to the other guests.
 
@@ -43,9 +48,9 @@ var ledger*: Ledger
 var dagReady* = false
 
 # -- wire format -----------------------------------------------------------------
-proc paperJson(p: Paper): JsonNode =
+proc paperJson(p: Paper; extensions = 0): JsonNode =
   %*{"t": "dag-paper", "id": p.id, "title": p.title, "authors": p.authors,
-     "content": p.content,
+     "content": p.content, "extensions": extensions,
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
 
 proc signoffJson(s: SignOff): JsonNode =
@@ -74,7 +79,8 @@ proc ledgerJson(l: Ledger): JsonNode =
                  "reason": e.reason, "replacement": e.replacement}
   %*{"t": "dag-ledger", "papers": papers, "balances": balances, "genesis": genesis,
      "order": l.order.mapIt(newJString(it)), "founders": l.founders,
-     "edges": edges, "signoffs": signoffs, "requireSignatures": l.requireSignatures,
+     "edges": edges, "signoffs": signoffs, "byRule": l.byRule,
+     "drawSize": l.drawSize, "drawMin": l.drawMin, "requireSignatures": l.requireSignatures,
      "declarations": toSeq(l.declarations.values).mapIt(
        %*{"orcid": it.orcid, "key": it.key, "issued": it.issued, "sig": it.sig})}
 
@@ -82,8 +88,12 @@ proc citationsOf(j: JsonNode): seq[Citation] =
   for c in j["citations"]:
     result.add Citation(paperId: c["paperId"].getStr(), doi: c["doi"].getStr())
 
+proc myKeyId(): string   # this machine's key id, "" without one (below)
+
 proc onDagPaper(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
-  ## A paper submitted for review: relay it (host), add it to our pending list.
+  ## A paper submitted for review: relay it (host), add it to our pending
+  ## list. With assignment by rule we draw its candidates ourselves (the
+  ## same draw every peer makes) and say so if we are one of them.
   relay(j)
   try:
     let p = Paper(id: j["id"].getStr(), title: j["title"].getStr(),
@@ -91,9 +101,19 @@ proc onDagPaper(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSen
                   citations: citationsOf(j), fee: defaultFee,
                   content: j{"content"}.getStr())
     if not ledger.isCommitted(p.id) and not ledger.pending.anyIt(it.paper.id == p.id):
-      ledger.pending.add Registration(paper: p)
-      app.msg = "dag: paper for review -- '" & p.title &
-                "' -- wkbenchless ctl dag-review " & p.id[0 ..< 8] & " accept"
+      ledger.queue(p)
+      let ext = j{"extensions"}.getInt()
+      if ext > 0 and ledger.pending[^1].candidates.len > 0:
+        ledger.pending[^1].extensions = ext
+        discard ledger.drawCandidates(ledger.pending[^1])
+      let review = "wkbenchless ctl dag-review " & p.id[0 ..< 8] & " accept"
+      app.msg =
+        if not ledger.byRule: "dag: paper for review -- '" & p.title & "' -- " & review
+        elif myKeyId().len > 0 and myKeyId() in ledger.pending[^1].candidates:
+          "dag: you are a reviewer candidate for '" & p.title & "' -- " & review
+        elif ledger.pending[^1].candidates.len == 0:
+          "dag: '" & p.title & "' submitted; waiting for a larger reviewer pool"
+        else: "dag: '" & p.title & "' submitted; reviewers drawn"
   except CatchableError:
     app.msg = "dag: malformed dag-paper message"
 
@@ -130,7 +150,7 @@ proc onDagSyncRequest(app: var App; j: JsonNode; isHost: bool; reply, relay: Col
   ## A guest asks for the whole ledger: the host answers.
   if isHost and dagReady:
     reply(ledgerJson(ledger))
-    for reg in ledger.pending: reply(paperJson(reg.paper))
+    for reg in ledger.pending: reply(paperJson(reg.paper, reg.extensions))
 
 proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
   ## The host's whole ledger: a guest replaces its own with it.
@@ -154,6 +174,9 @@ proc onDagLedger(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSe
                              reason: e{"reason"}.getStr(),
                              replacement: e{"replacement"}.getStr())
     l.requireSignatures = j{"requireSignatures"}.getBool()
+    l.byRule = j{"byRule"}.getBool()
+    l.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
+    l.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
     for d in j{"declarations"}.getElems():
       try:
         l.recordDeclaration(Declaration(orcid: d["orcid"].getStr(),
@@ -185,6 +208,24 @@ proc loadMyIdentity(): bool =
     except IdentityError:
       discard
   haveIdentity
+
+proc myKeyId(): string =
+  if loadMyIdentity(): myIdentity.keyId else: ""
+
+proc onDagExtend(app: var App; j: JsonNode; isHost: bool; reply, relay: CollabSend) =
+  ## Another peer extended a paper's draw: do the same.
+  relay(j)
+  if not dagReady: return
+  try:
+    let pid = j["paperId"].getStr()
+    ledger.extendDraw(pid)
+    app.msg = "dag: reviewer draw extended for " & pid[0 ..< 8] &
+              (if myKeyId().len > 0 and myKeyId() in ledger.candidatesOf(pid):
+                 " -- you are now a candidate" else: "")
+  except LedgerError as e:
+    app.msg = "dag extend: " & e.msg
+  except KeyError:
+    app.msg = "dag: malformed dag-extend message"
 
 proc declarationJson(d: Declaration): JsonNode =
   %*{"t": "dag-declaration", "orcid": d.orcid, "key": d.key,
@@ -331,12 +372,13 @@ proc extend*(app: var App) =
   registerCollabHandler("dag-review", onDagReview)
   registerCollabHandler("dag-declaration", onDagDeclaration)
   registerCollabHandler("dag-signoff", onDagSignoff)
+  registerCollabHandler("dag-extend", onDagExtend)
   registerCollabHandler("dag-sync-request", onDagSyncRequest)
   registerCollabHandler("dag-ledger", onDagLedger)
   onPeerJoined(proc(a: var App; send: CollabSend) =
     if dagReady:                      # a new guest gets the ledger and the queue
       send(ledgerJson(ledger))
-      for reg in ledger.pending: send(paperJson(reg.paper)))
+      for reg in ledger.pending: send(paperJson(reg.paper, reg.extensions)))
   onCollabStatus(dagStatus)
   registerCtlVerb("dag-identity", "create or show your signing key: [orcid]",
     proc(a: var App; args: seq[string]; body: string): string =
@@ -362,9 +404,11 @@ proc extend*(app: var App) =
           result.add "\ndeclaration refused: " & e.msg
       a.msg = result.splitLines()[0])
 
-  registerCtlVerb("dag-init", "create a ledger: <supply> <id1,id2,...|me> [--signed]",
+  registerCtlVerb("dag-init",
+    "create a ledger: <supply> <id1,id2,...|me> [--signed] [--rule] [--draw=K/min]",
     proc(a: var App; args: seq[string]; body: string): string =
-      if args.len < 2: return "usage: dag-init <supply> <id1,id2,...> [--signed]"
+      if args.len < 2:
+        return "usage: dag-init <supply> <id1,id2,...> [--signed] [--rule] [--draw=K/min]"
       let supply = try: parseInt(args[0]) except: 1000
       var ids = args[1].split(",").mapIt(it.strip)
       if "me" in ids:
@@ -373,11 +417,22 @@ proc extend*(app: var App) =
         ids = ids.mapIt(if it == "me": myIdentity.keyId else: it)
       ledger = newLedger(supply, ids)
       ledger.requireSignatures = "--signed" in args
+      ledger.byRule = "--rule" in args
+      for arg in args:
+        if arg.startsWith("--draw="):
+          let parts = arg[7 .. ^1].split("/")
+          try:
+            ledger.drawSize = parseInt(parts[0])
+            if parts.len > 1: ledger.drawMin = parseInt(parts[1])
+          except ValueError:
+            return "dag: --draw=K/min takes two numbers, e.g. --draw=9/6"
       dagReady = true
       if loadMyIdentity():
         try: discard declareMine() except LedgerError: discard
       a.msg = "dag: ledger created, supply=" & $supply & ", " & $ids.len &
-              " members" & (if ledger.requireSignatures: ", signed reviews" else: "")
+              " members" & (if ledger.requireSignatures: ", signed" else: "") &
+              (if ledger.byRule: ", reviewers by rule (K=" & $ledger.drawSize &
+                                 ", min " & $ledger.drawMin & ")" else: "")
       a.msg)
 
   registerCtlVerb("dag-import", "import a paper by DOI: <doi> <title>",
@@ -498,9 +553,58 @@ proc extend*(app: var App) =
       if ledger.pending.len == 0: return "dag: no pending papers"
       var lines: seq[string]
       for reg in ledger.pending:
-        lines.add reg.paper.id[0 ..< 8] & "  '" & reg.paper.title &
-                 "'  (" & $reg.acceptCount & "/" & $minReviewers & " accepts)"
+        var line = reg.paper.id[0 ..< 8] & "  '" & reg.paper.title &
+                   "'  (" & $reg.acceptCount & "/" & $minReviewers & " accepts"
+        if ledger.byRule:
+          line.add(if reg.candidates.len == 0: ", waiting for reviewer pool"
+                   else: ", " & $reg.candidates.len & " candidates")
+          if myKeyId().len > 0 and myKeyId() in reg.candidates:
+            line.add ", you are one"
+        lines.add line & ")"
       lines.join("\n"))
+
+  proc findPending(prefix: string): int =
+    for i, reg in ledger.pending:
+      if reg.paper.id.startsWith(prefix): return i
+    -1
+
+  registerCtlVerb("dag-candidates", "candidate set of a pending paper: <paperId>",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger"
+      if args.len < 1: return "usage: dag-candidates <paperId>"
+      let i = findPending(args[0])
+      if i < 0: return "dag: no pending paper " & args[0]
+      let reg = ledger.pending[i]
+      if not ledger.byRule: return "dag: this ledger takes volunteer reviewers"
+      if reg.candidates.len == 0:
+        return "dag: waiting -- " & $ledger.drawOrder(reg.paper, reg.seed,
+               ledger.order.len).len & " eligible after conflicts, " &
+               $ledger.drawMin & " needed"
+      var lines = @["'" & reg.paper.title & "' -- " & $reg.candidates.len &
+                    " candidates at height " & $reg.height &
+                    (if reg.extensions > 0: ", " & $reg.extensions & " extension(s)" else: "") &
+                    (if ledger.verifyDraw(reg): ", draw verified" else: ", DRAW DOES NOT VERIFY")]
+      for c in reg.candidates:
+        let orcid = ledger.orcidOf(c)
+        lines.add "  " & (if c.len > 28: c[0 ..< 28] & "…" else: c) &
+                  (if orcid.len > 0: "  " & orcid else: "") &
+                  (if c == myKeyId(): "  (you)" else: "")
+      lines.join("\n"))
+
+  registerCtlVerb("dag-extend", "draw K more reviewer candidates: <paperId>",
+    proc(a: var App; args: seq[string]; body: string): string =
+      if not dagReady: return "dag: no ledger"
+      if args.len < 1: return "usage: dag-extend <paperId>"
+      let i = findPending(args[0])
+      if i < 0: return "dag: no pending paper " & args[0]
+      let pid = ledger.pending[i].paper.id
+      try:
+        ledger.extendDraw(pid)
+        collabBroadcast(%*{"t": "dag-extend", "paperId": pid})
+        a.msg = "dag: " & $ledger.pending[i].candidates.len & " candidates for " & pid[0 ..< 8]
+        a.msg
+      except LedgerError as e:
+        "dag: " & e.msg)
 
   registerCtlVerb("dag-citedby", "who cites this paper: <paperId>",
     proc(a: var App; args: seq[string]; body: string): string =

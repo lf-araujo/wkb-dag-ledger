@@ -190,7 +190,22 @@ Assignment is by rule from the moment of submission. The rule:
 
 Parameters to settle: =K=, the number of reviews needed, =FIELD_MIN=,
 the deadline, and what "field" is (citation proximity alone, or with
-declared areas).
+declared areas). The code starts at =K= = 9 and a minimum pool of 6
+(3× and 2× the 3 reviews needed), set per ledger with =--draw=K/min=.
+
+How the code draws (=src/wkbdag.nim=, "reviewer assignment by rule"):
+- The draw is pinned to a /ledger height/, the number of committed
+  papers when it was made. The pool and the conflicts are computed from
+  the founders and the first =height= committed papers only, so a later
+  commit cannot change a past draw, and anyone can re-check it.
+- Each pool member is ranked by =hash(seed, member)= and the first =K=
+  are the candidates; an extension takes the next =K= from the same
+  ranking, so it never drops a candidate already drawn. The seed is the
+  paper id; a revision will keep its original's seed.
+- A paper whose pool after conflicts is below the minimum waits undrawn;
+  each commit grows the pool and retries it.
+- Until ring signatures exist, a review names its reviewer and the
+  ledger checks they are a candidate.
 
 *** A minimal ledger on each machine
 The full ledger will become enormous: every descriptor, citation edge,
@@ -629,7 +644,7 @@ results follow from the code and data/. That is §4.
 - [ ] Paper outline: nanopub (as contrast) and IDEBT in §7; revise §4 anti-gaming and §8 rubber-stamping to match
 - [ ] Later: =dag-export-nanopub= announces committed papers on the nanopub network
 
-* Tasks: workflow alignment [4/17]
+* Tasks: workflow alignment [5/17]
 - [X] Identities, core: Ed25519 keys via libsodium (=src/wkbsodium.nim=, =src/wkbidentity.nim=); ORCID check digit; signed declarations recorded on the ledger; signed reviews (=requireSignatures=); sealed messages for the mailbox. Tests written, not yet run
 - [X] Identities, use: one shared key file (=<data dir>/wkb-dag/identity.json=); =dag-identity= creates and declares it, Cartouche creates it on first run; =#+AUTHOR: Name (ORCID)= resolves to the declared key; =dag-review= and Cartouche sign; =dag-init ... --signed= turns =requireSignatures= on
 - [ ] Archive peer: HTTPS service holding the DAG and the side store (blobs by hash, short-lived encrypted mailbox); clients post to and read from several
@@ -638,7 +653,7 @@ results follow from the code and data/. That is §4.
 - [ ] Request record and stage machine in wkb-dag-ledger; =manuscript-status=
 - [X] Sign-off: the paper id covers a content hash of the manuscript text; each co-author signs that id (=dag-signoff=, or Cartouche's "Sign off" on return); on a =--signed= ledger =submit= refuses until every author has signed this exact version. Tests written, not yet run
 - [ ] Co-author review rounds (=request-review=): copies edited in CriticMarkup and sent back, no live co-editing; the last round asks for sign-off on the version sent
-- [ ] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw on timeout; =dag-candidates= verifies it
+- [X] Assignment rule: eligible pool, conflicts, hash-seeded draw of =K= candidates, extension draw (=dag-extend=); =dag-candidates= verifies it. =dag-init --rule [--draw=K/min]=; trust floor and liveness still to add to the pool. Tests written, not yet run
 - [ ] Field routing behind =FIELD_MIN=; whole-network draw until a field's pool passes it
 - [ ] Anonymous reviews: linkable ring signatures over the candidate set; one review per link tag; same tag across revision rounds
 - [X] Reviewer rewards: every completed review is paid (any verdict but abstain), not only acceptances

@@ -23,8 +23,11 @@
 ##     mutated or removed.
 ##   - The genesis registry maps DOIs to DAG IDs for papers imported
 ##     from the traditional publishing system.
+##   - With `byRule`, reviewers are not volunteers: each submission draws
+##     a candidate set from the eligible pool, minus conflicts, seeded by
+##     the paper hash, and only candidates may review it.
 
-import std/[tables, strutils, sequtils]
+import std/[tables, strutils, sequtils, algorithm]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
 import wkbbib, wkbidentity
 export wkbidentity
@@ -34,6 +37,8 @@ const
   defaultFee* = 10             ## coins to register a paper
   reviewerShare* = 30          ## % of the fee that goes to reviewers
   faucetAmount* = 5           ## coins given to a new identity (once)
+  defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
+  defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
 
 type
   PaperId* = string            ## SHA-1 hex digest (upgrade target: SHA-256)
@@ -70,6 +75,11 @@ type
   Registration* = object
     paper*: Paper
     reviews*: seq[Review]
+    seed*: PaperId              ## what seeds the draw: the paper id (a
+                                ## revision will keep its original's seed)
+    height*: int                ## ledger height (`order.len`) the draw used
+    extensions*: int            ## extension draws so far
+    candidates*: seq[string]    ## the drawn candidate set; empty = waiting
 
   StatusKind* = enum
     skRetracts = "retracts"     ## the paper is withdrawn
@@ -107,6 +117,9 @@ type
     requireSignatures*: bool             ## reviews and sign-offs must be signed
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
+    byRule*: bool                        ## reviewers drawn by rule, not volunteers
+    drawSize*: int                       ## K, candidates per draw
+    drawMin*: int                        ## minimum pool after conflicts
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -190,6 +203,94 @@ proc missingSignoffs*(l: Ledger; p: Paper): seq[string] =
   for a in p.authors:
     if not have.anyIt(it.signer == a): result.add a
 
+# -- reviewer assignment by rule ----------------------------------------------
+# The candidate set is a pure function of public ledger data at a given
+# height: the founders, the authors of the first `height` committed papers,
+# the paper itself and the seed. Every peer computes the same set, and
+# anyone can verify it later from the registration's `height`.
+
+proc eligiblePool*(l: Ledger; height: int): seq[string] =
+  ## Identities with reviewing stake at `height`: founders and authors of
+  ## the first `height` committed papers. On a signed ledger only key ids
+  ## (names cannot sign). Sorted, without repeats.
+  ## (Next: the trust floor and a recent liveness record.)
+  var pool = l.founders
+  for i in 0 ..< min(height, l.order.len):
+    for a in l.papers[l.order[i]].authors:
+      if a notin pool: pool.add a
+  if l.requireSignatures: pool.keepItIf(it.isKeyId)
+  pool.sorted
+
+proc conflictsOf*(l: Ledger; p: Paper; height: int): seq[string] =
+  ## Who may not review `p`: its authors and their co-authors on the first
+  ## `height` committed papers. (Sign-offs need no entry: only an author's
+  ## sign-off counts, and authors are already here.)
+  result = p.authors
+  for i in 0 ..< min(height, l.order.len):
+    let other = l.papers[l.order[i]]
+    if other.authors.anyIt(it in p.authors):
+      for a in other.authors:
+        if a notin result: result.add a
+
+proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int): seq[string] =
+  ## The whole eligible pool minus conflicts, in draw order: each member
+  ## ranked by hash(seed, member), so nobody (the author included) can
+  ## steer the order, and an extension draw is simply the next members.
+  let conflicts = l.conflictsOf(p, height)
+  var ranked: seq[(string, string)]
+  for id in l.eligiblePool(height):
+    if id notin conflicts:
+      ranked.add ($secureHash("wkb-dag draw\n" & seed & "\n" & id), id)
+  ranked.sort()
+  ranked.mapIt(it[1])
+
+proc drawCandidates*(l: Ledger; reg: var Registration): bool =
+  ## Draw (or extend) the candidate set at the current height. False, and
+  ## no candidates, while the pool after conflicts is below `drawMin`: the
+  ## paper waits rather than going out with weak anonymity.
+  if reg.seed.len == 0: reg.seed = reg.paper.id
+  let height = if reg.candidates.len > 0: reg.height else: l.order.len
+  let order = l.drawOrder(reg.paper, reg.seed, height)
+  if order.len < l.drawMin:
+    reg.candidates.setLen 0
+    return false
+  reg.height = height
+  reg.candidates = order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
+  true
+
+proc verifyDraw*(l: Ledger; reg: Registration): bool =
+  ## Recompute the candidate set from the registration's height, seed and
+  ## extensions; true if it matches the one recorded.
+  if reg.candidates.len == 0: return true
+  let order = l.drawOrder(reg.paper, reg.seed, reg.height)
+  reg.candidates == order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
+
+proc extendDraw*(l: var Ledger; paperId: PaperId) =
+  ## Too few candidates took the paper up: widen the set by another `K`
+  ## from the same draw order. (The deadline that triggers this is the
+  ## peers' policy; the extension itself is a ledger record.)
+  for i in 0 ..< l.pending.len:
+    if l.pending[i].paper.id == paperId:
+      if l.pending[i].candidates.len == 0:
+        raise newException(LedgerError, "not drawn yet (waiting for a larger pool)")
+      inc l.pending[i].extensions
+      discard l.drawCandidates(l.pending[i])
+      return
+  raise newException(LedgerError, "no pending registration for " & paperId)
+
+proc candidatesOf*(l: Ledger; paperId: PaperId): seq[string] =
+  ## The current candidate set of a pending paper (empty: waiting, or
+  ## not pending).
+  for reg in l.pending:
+    if reg.paper.id == paperId: return reg.candidates
+
+proc queue*(l: var Ledger; p: Paper) =
+  ## Add a paper to `pending` without validation (a peer relaying a
+  ## submission it already checked), drawing candidates when `byRule`.
+  var reg = Registration(paper: p, seed: p.id)
+  if l.byRule: discard l.drawCandidates(reg)
+  l.pending.add reg
+
 # -- registration lifecycle ---------------------------------------------------
 proc submit*(l: var Ledger; p: Paper) =
   ## Queue a paper for review. Raises LedgerError if it does not validate
@@ -201,7 +302,7 @@ proc submit*(l: var Ledger; p: Paper) =
     let missing = l.missingSignoffs(p)
     if missing.len > 0:
       raise newException(LedgerError, "missing sign-off from " & missing.join(", "))
-  l.pending.add Registration(paper: p)
+  l.queue(p)
 
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a
@@ -274,6 +375,10 @@ proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
     if l.pending[i].paper.id == paperId:
       if r.reviewerId in l.pending[i].paper.authors:
         raise newException(LedgerError, "cannot review your own paper")
+      if l.byRule and r.reviewerId notin l.pending[i].candidates:
+        raise newException(LedgerError,
+          if l.pending[i].candidates.len == 0: "not drawn yet: the pool is too small"
+          else: "not a candidate for this paper: " & r.reviewerId)
       for existing in l.pending[i].reviews:
         if existing.reviewerId == r.reviewerId:
           raise newException(LedgerError, "duplicate review from " & r.reviewerId)
@@ -332,6 +437,11 @@ proc commit*(l: var Ledger; reg: var Registration) =
       l.pending.delete i
       break
   reg.reviews.setLen 0
+  # the pool just grew: papers waiting for one may now be drawn
+  if l.byRule:
+    for i in 0 ..< l.pending.len:
+      if l.pending[i].candidates.len == 0:
+        discard l.drawCandidates(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
 proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
@@ -339,6 +449,8 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
   ## identities (their starting stake against sybil reviewers).
   result.supply = initialSupply
   result.founders = identities
+  result.drawSize = defaultDrawSize
+  result.drawMin = defaultDrawMin
   if identities.len > 0 and initialSupply > 0:
     let share = initialSupply div identities.len
     for id in identities:
