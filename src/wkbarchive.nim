@@ -34,7 +34,9 @@
 ## API (JSON unless noted):
 ##   GET    /state                       height, root, papers, pending
 ##   GET    /records?since=N             up to 1000 records from index N
-##   POST   /records                     append one record (422 if refused)
+##   POST   /records                     append one record (422 if refused); a
+##                                       mirror forwards it to the archive it
+##                                       follows and returns that answer
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
 ##   GET    /trust?key=KEYID             a key's IDEBT trust, and the floor
@@ -240,8 +242,21 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
           "root": a.root, "records": recs})
       elif req.reqMethod == HttpPost:
         if a.follow.len > 0:
-          await req.errorReply(Http403, "this archive mirrors " & a.follow &
-                               "; post records there")
+          # a mirror forwards posts to the archive it follows (which sets
+          # the one order) and answers with its answer; the record reaches
+          # this mirror's log through the follow loop
+          let client = newAsyncHttpClient()
+          try:
+            let resp = await client.request(a.follow & "/records", httpMethod = HttpPost,
+                                            body = req.body)
+            let body = await resp.body
+            await req.respond(resp.code, body,
+                              newHttpHeaders({"Content-Type": "application/json"}))
+          except CatchableError as e:
+            await req.errorReply(Http502, "the archive this one mirrors (" & a.follow &
+                                 ") cannot be reached: " & e.msg)
+          finally:
+            client.close()
           return
         let record = parseJson(req.body)
         if record{"t"}.getStr == rkPaper:
