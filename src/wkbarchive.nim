@@ -40,6 +40,8 @@
 ##   GET    /candidacies?key=KEYID       pending papers KEYID is a candidate for
 ##   GET    /keys?orcid=ORCID            keys declared for an ORCID iD (not revoked)
 ##   GET    /trust?key=KEYID             a key's IDEBT trust, and the floor
+##   GET    /claimable?tag=link:…        published papers holding pay for a
+##                                       reviewer pseudonym (and their seeds)
 ##   GET    /lookup?doi=DOI | ?dagid=ID  the committed paper a citation names
 ##   GET    /reviews?paper=ID            the review records of a paper (pending
 ##                                       or committed), from the log
@@ -297,6 +299,16 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
                                       "reviewed": not a.ledger.papers[pid].imported,
                                       "status": $a.ledger.status(pid),
                                       "title": a.ledger.papers[pid].title})
+    of "claimable":
+      let tag = req.queryParam("tag")
+      var items = newJArray()
+      for slot, amount in a.ledger.heldReviews:
+        let bar = slot.find('|')
+        if bar > 0 and slot[bar + 1 .. ^1] == tag:
+          let pid = slot[0 ..< bar]
+          items.add %*{"paperId": pid, "seed": a.ledger.seeds.getOrDefault(pid),
+                       "amount": amount}
+      await req.jsonReply(Http200, %*{"tag": tag, "papers": items})
     of "trust":
       let key = req.queryParam("key")
       let score = a.ledger.trustScores().getOrDefault(key)

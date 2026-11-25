@@ -132,6 +132,11 @@ proc trustOf*(archive, key: string): tuple[trust, unit, floor: int64; eligible: 
   (j["trust"].getBiggestInt, j["unit"].getBiggestInt, j["floor"].getBiggestInt,
    j["eligible"].getBool)
 
+proc claimable*(archive, tag: string): seq[tuple[paperId, seed: string; amount: int]] =
+  ## Published papers holding pay for a reviewer pseudonym (link tag).
+  for it in callJson(archive & "/claimable?tag=" & encodeUrl(tag))["papers"]:
+    result.add (it["paperId"].getStr, it["seed"].getStr, it["amount"].getInt)
+
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
   for k in callJson(archive & "/keys?orcid=" & encodeUrl(orcid))["keys"]:
