@@ -212,6 +212,7 @@ proc candidacies(a: Archive; key: string): JsonNode =
       entry["height"] = %reg.height
       entry["candidates"] = %reg.candidates
       entry["revision"] = %reg.revision
+      entry["byField"] = %reg.byField
       entry["response"] = %(if reg.responses.len > 0: reg.responses[^1] else: "")
       var ring: seq[string]
       for p in a.ledger.ringOf(reg, reg.candidates.len): ring.add p.ringKeyId

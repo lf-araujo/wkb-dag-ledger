@@ -594,6 +594,47 @@ block:
   except LedgerError:
     check "history only once", true
 
+# -- field routing behind FIELD_MIN ----------------------------------------------
+block:
+  # twelve members; f1..f6 wrote in "the field" (papers citing seedA), the
+  # rest elsewhere (citing seedB)
+  var members: seq[string]
+  for i in 1 .. 6: members.add "f" & $i & "@tox"
+  for i in 1 .. 6: members.add "o" & $i & "@tox"
+  var l = newLedger(1200, members)
+  l.byRule = true
+  l.drawSize = 3
+  l.drawMin = 3
+  l.importPaper("10.20/seed-a", "Seed A", @["ancient"])
+  l.importPaper("10.20/seed-b", "Seed B", @["ancient"])
+  let a = l.genesisDoi["10.20/seed-a"]
+  let b = l.genesisDoi["10.20/seed-b"]
+  var work: Table[string, PaperId]
+  for m in members:
+    let topic = if m.startsWith("f"): a else: b
+    let q = makePaper("Work of " & m, @[m], @[Citation(paperId: topic)], fee = 0)
+    l.papers[q.id] = q
+    l.order.add q.id
+    work[m] = q.id
+  # a new paper must cite a reviewed one: it cites f2's work (and seed A)
+  let p = makePaper("New in the field", @["f1@tox"],
+                    @[Citation(paperId: a), Citation(paperId: work["f2@tox"])])
+  l.fieldMin = 4                       # f2..f6 (five, after conflicts) suffice
+  check "the field", l.fieldOf(p, l.order.len).len >= 6
+  l.submit(p)
+  let reg = l.pending[0]
+  check "routed by field", reg.byField
+  check "every candidate from the field", reg.candidates.allIt(it.startsWith("f"))
+  check "field draw verifies", l.verifyDraw(reg)
+
+  var l2 = l
+  l2.pending.setLen 0
+  l2.fieldMin = 10                     # the field is too small: everyone
+  let p2 = makePaper("New in the field, small network", @["f1@tox"],
+                     @[Citation(paperId: a), Citation(paperId: work["f2@tox"])])
+  l2.submit(p2)
+  check "below FIELD_MIN: the whole network", not l2.pending[0].byField
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

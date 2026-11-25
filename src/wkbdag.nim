@@ -41,6 +41,8 @@ const
   faucetAmount* = 5           ## coins given to a new identity (once)
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
+  defaultFieldMin* = 3 * defaultDrawSize ## FIELD_MIN: a field's own pool, after
+                                         ## conflicts, needed to draw from it alone
   reviewPoolId* = "pool:reviews"       ## where anonymous reviewers' pay goes,
                                        ## until it can be paid unlinkably
   commonPoolId* = "pool:common"        ## shares nobody can claim (authors of
@@ -105,6 +107,7 @@ type
     height*: int                ## ledger height (`order.len`) the draw used
     extensions*: int            ## extension draws so far
     candidates*: seq[string]    ## the drawn candidate set; empty = waiting
+    byField*: bool              ## drawn from the paper's field, not everyone
     revision*: int              ## 0 as submitted, then 1, 2, ... per revision
     previous*: seq[Review]      ## reviews of the earlier versions, in order
     responses*: seq[string]     ## per revision: the authors' response letter
@@ -164,6 +167,7 @@ type
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
     drawSize*: int                       ## K, candidates per draw
     drawMin*: int                        ## minimum pool after conflicts
+    fieldMin*: int                       ## FIELD_MIN (0: never route by field)
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -317,15 +321,52 @@ proc conflictsOf*(l: Ledger; p: Paper; height: int): seq[string] =
       for a in other.authors:
         if a notin result: result.add a
 
-proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int): seq[string] =
-  ## The whole eligible pool minus conflicts, in draw order: each member
-  ## ranked by hash(seed, member), so nobody (the author included) can
-  ## steer the order, and an extension draw is simply the next members.
+proc fieldOf*(l: Ledger; p: Paper; height: int): seq[string] =
+  ## The paper's field at `height`, by citation proximity: the authors of
+  ## the papers it cites, and the authors of the papers that cite any of
+  ## those too. Only the first `height` papers count, so the field (like
+  ## the rest of a draw) is fixed once drawn.
+  var known: seq[PaperId]
+  for i in 0 ..< min(height, l.order.len): known.add l.order[i]
+  var cited: seq[PaperId]
+  for e in l.edgesOf(p):
+    if e in known: cited.add e
+  proc addAuthors(res: var seq[string]; q: Paper) =
+    for a in q.authors:
+      if a notin res: res.add a
+  for e in cited: result.addAuthors(l.papers[e])
+  for id in known:
+    let q = l.papers[id]
+    if q.id == p.id: continue
+    for e in l.edgesOf(q):
+      if e in cited and e in known:
+        result.addAuthors(q)
+        break
+
+proc drawPool(l: Ledger; p: Paper; height: int): tuple[pool: seq[string]; byField: bool] =
+  ## Who can be drawn: the eligible pool minus conflicts -- only the
+  ## paper's field when that field alone reaches FIELD_MIN, else everyone.
   let conflicts = l.conflictsOf(p, height)
-  var ranked: seq[(string, string)]
+  var everyone: seq[string]
   for id in l.eligiblePool(height):
-    if id notin conflicts:
-      ranked.add ($secureHash("wkb-dag draw\n" & seed & "\n" & id), id)
+    if id notin conflicts: everyone.add id
+  if l.fieldMin > 0:
+    let near = l.fieldOf(p, height)
+    let field = everyone.filterIt(it in near)
+    if field.len >= l.fieldMin: return (field, true)
+  (everyone, false)
+
+proc routedByField*(l: Ledger; p: Paper; height: int): bool =
+  l.drawPool(p, height).byField
+
+proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int): seq[string] =
+  ## The drawable pool (field or everyone, see `drawPool`) in draw order:
+  ## each member ranked by hash(seed, member), so nobody (the author
+  ## included) can steer the order, and an extension draw is simply the
+  ## next members.
+  var ranked: seq[(string, string)]
+  for id in l.drawPool(p, height).pool:
+    ranked.add ($secureHash("wkb-dag draw\n" & seed & "\n" & id), id)
   ranked.sort()
   ranked.mapIt(it[1])
 
@@ -341,6 +382,7 @@ proc drawCandidates*(l: Ledger; reg: var Registration): bool =
     return false
   reg.height = height
   reg.candidates = order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
+  reg.byField = l.routedByField(reg.paper, height)
   true
 
 proc verifyDraw*(l: Ledger; reg: Registration): bool =
@@ -745,6 +787,7 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
   result.founders = identities
   result.drawSize = defaultDrawSize
   result.drawMin = defaultDrawMin
+  result.fieldMin = defaultFieldMin
   if identities.len > 0 and initialSupply > 0:
     let share = initialSupply div identities.len
     for id in identities:

@@ -51,7 +51,7 @@ const emptyRoot* = ""
 proc genesisRecord*(l: Ledger): JsonNode =
   %*{"t": rkGenesis, "supply": l.supply, "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
-     "drawSize": l.drawSize, "drawMin": l.drawMin}
+     "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin}
 
 proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
@@ -176,6 +176,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     g.byRule = j{"byRule"}.getBool
     g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
     g.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
+    g.fieldMin = j{"fieldMin"}.getInt(defaultFieldMin)
     l = g
     "genesis: " & $g.founders.len & " founders"
   of rkDeclaration:
