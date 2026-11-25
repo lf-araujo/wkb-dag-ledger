@@ -725,6 +725,75 @@ block:
   check "coins shown with decimals", formatCoins(2_750_000) == "2.75" and
     formatCoins(10 * coinUnit) == "10" and formatCoins(-500_000) == "-0.5"
 
+# -- faucet on a signed ledger: the key itself, once per ORCID iD -----------------
+block:
+  let ann = newIdentity("0000-0002-1825-0097")
+  let ann2 = newIdentity("0000-0002-1825-0097")          # a second key, same ORCID iD
+  let mal = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(100, @["f@tox"])
+  l.requireSignatures = true
+  for x in [ann, ann2, mal]: l.recordDeclaration(x.declare("2026-11-25"))
+  let supply0 = l.supply
+  try:
+    l.faucet(ann.keyId, mal.sign(faucetText(ann.keyId)))
+    check "a faucet claim for someone else is refused", false
+  except LedgerError:
+    check "a faucet claim for someone else is refused", true
+  l.faucet(ann.keyId, ann.sign(faucetText(ann.keyId)))
+  check "the key's own claim is paid", l.balances[ann.keyId] == faucetAmount
+  check "the supply records the minting", l.supply == supply0 + faucetAmount
+  try:
+    l.faucet(ann2.keyId, ann2.sign(faucetText(ann2.keyId)))
+    check "once per ORCID iD, not per key", false
+  except LedgerError:
+    check "once per ORCID iD, not per key", true
+  try:
+    l.faucet("nobody", "")
+    check "only declared keys", false
+  except LedgerError:
+    check "only declared keys", true
+
+# -- reserved fees, the no-edge pool, splits between cited papers -------------------
+block:
+  var l = newLedger(60, @["alice@tox", "bob@tox", "carol@tox", "dave@tox"])   # 15 each
+  let refs = @[Reference(text: "a book")]
+  let a1 = makePaper("First", @["alice@tox"], @[], references = refs)
+  l.submit(a1)                                       # reserves 10 of alice's 15
+  check "a fee is reserved while under review", l.available("alice@tox") == 5 * coinUnit
+  try:
+    l.transfer("alice@tox", "zed@tox", 6 * coinUnit)
+    check "reserved coins cannot be transferred", false
+  except LedgerError:
+    check "reserved coins cannot be transferred", true
+  try:
+    l.submit(makePaper("Second", @["alice@tox"], @[], references = refs))
+    check "nor pay a second fee", false
+  except LedgerError:
+    check "nor pay a second fee", true
+  # a revision replaces the reserved paper: its own reservation does not count
+  let alice = newIdentity("0000-0002-1825-0097")
+  var m = newLedger(60, @[alice.keyId, "bob@tox", "carol@tox", "dave@tox"])
+  let v1 = makePaper("Rev", @[alice.keyId], @[], content = "v1", references = refs)
+  m.submit(v1)
+  m.addReview(v1.id, Review(paperId: v1.id, reviewerId: "bob@tox", verdict: rvSendBack))
+  let v2 = makePaper("Rev", @[alice.keyId], @[], content = "v2", references = refs)
+  m.revise(alice.signRevision(v1.id, v2))
+  check "a revision is not refused for the fee it replaces", m.pending[0].paper.id == v2.id
+  # the inaugural paper cites nothing on the DAG: its cited share is pooled
+  for r in ["bob@tox", "carol@tox", "dave@tox"]:
+    l.addReview(a1.id, Review(paperId: a1.id, reviewerId: r, verdict: rvAccept))
+  let pool0 = l.balances.getOrDefault(commonPoolId)
+  var reg = l.pending[0]
+  l.commit(reg)
+  check "with nothing on the DAG to pay, the cited share is pooled",
+    l.balances.getOrDefault(commonPoolId) == pool0 + 7 * coinUnit
+  check "and acceptance never leaves a negative balance", l.balances["alice@tox"] >= 0
+  var total = 0
+  for _, v in l.balances: total += v
+  for _, v in l.held: total += v
+  for _, v in l.heldReviews: total += v
+  check "no coin is lost", total == l.supply
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

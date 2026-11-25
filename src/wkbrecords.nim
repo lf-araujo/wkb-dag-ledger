@@ -65,8 +65,12 @@ proc importRecord*(doi, title: string; authors: seq[string];
                    orcids: seq[string] = @[]): JsonNode =
   %*{"t": rkImport, "doi": doi, "title": title, "authors": authors, "orcids": orcids}
 
-proc faucetRecord*(toId: string): JsonNode =
-  %*{"t": rkFaucet, "to": toId}
+proc faucetRecord*(toId: string; signature = ""): JsonNode =
+  %*{"t": rkFaucet, "to": toId, "signature": signature}
+
+proc faucetClaim*(id: Identity): JsonNode =
+  ## A key's own faucet claim (signed ledgers): once per ORCID iD.
+  faucetRecord(id.keyId, id.sign(faucetText(id.keyId)))
 
 proc signoffRecord*(s: SignOff): JsonNode =
   %*{"t": rkSignoff, "paperId": s.paperId, "signer": s.signer,
@@ -215,7 +219,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     "import " & doi
   of rkFaucet:
     let to = j.str("to")
-    l.faucet(to)
+    l.faucet(to, j{"signature"}.getStr)
     "faucet " & to
   of rkSignoff:
     let s = signoffOf(j)

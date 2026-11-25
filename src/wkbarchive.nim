@@ -185,6 +185,22 @@ proc crossrefRecord(doi: string): Future[JsonNode] {.async.} =
   finally:
     client.close()
 
+proc orcidListsKey(orcid, key: string): Future[bool] {.async.} =
+  ## Whether the public ORCID record lists the key as "wkb-dag:<key>" (the
+  ## owner's proof; an invented ORCID iD has no record).
+  let client = newAsyncHttpClient(userAgent = "wkb-dag-archive/0.1",
+                                  headers = newHttpHeaders({"Accept": "application/json"}))
+  try:
+    let fut = client.getContent("https://pub.orcid.org/v3.0/" & orcid & "/keywords")
+    if not await fut.withTimeout(crossrefTimeoutMs): return false
+    for k in parseJson(fut.read){"keyword"}.getElems:
+      if k{"content"}.getStr.strip == "wkb-dag:" & key: return true
+    return false
+  except CatchableError:
+    return false
+  finally:
+    client.close()
+
 proc importReferences(a: Archive; paper: JsonNode) {.async.} =
   ## Import the paper's DOIs that are not on the DAG yet (in parallel).
   var dois: seq[string]
@@ -262,6 +278,15 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
             client.close()
           return
         let record = parseJson(req.body)
+        if record{"t"}.getStr == rkFaucet and a.ledger.requireSignatures:
+          # the faucet pays once per ORCID iD; only if the key is on that
+          # ORCID record (so invented or borrowed ORCID iDs get nothing)
+          let key = record{"to"}.getStr
+          let orcid = a.ledger.orcidOf(key)
+          if orcid.len == 0 or not await orcidListsKey(orcid, key):
+            await req.errorReply(Http422, "the faucet pays a key listed on its " &
+              "ORCID record (keyword wkb-dag:" & key & ")")
+            return
         if record{"t"}.getStr == rkPaper:
           await a.importReferences(record)
         elif record{"t"}.getStr == rkRevision and not record{"paper"}.isNil:

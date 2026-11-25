@@ -197,6 +197,7 @@ type
                                          ## review history at its end)
     histories*: Table[PaperId, string]   ## committed paper -> its review history
                                          ## (archive address of the document)
+    faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
     held*: Table[string, int]            ## coins held for ORCID iDs of imported
                                          ## works' authors, until they declare a key
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
@@ -206,6 +207,19 @@ type
     endorsements*: seq[Endorsement]      ## in the order recorded
     trustFloor*: int64                   ## least IDEBT trust to be drawn (in
                                          ## trustUnit parts; 0: no floor)
+
+proc formatCoins*(units: int): string =
+  ## Micro-coins as coins with decimals, trailing zeros dropped: "10",
+  ## "0.75", "-2.5".
+  let sign = if units < 0: "-" else: ""
+  let a = abs(units)
+  result = sign & $(a div coinUnit)
+  let frac = a mod coinUnit
+  if frac > 0:
+    var f = $frac
+    while f.len < 6: f = "0" & f
+    while f.len > 0 and f[^1] == '0': f.setLen f.len - 1
+    result.add "." & f
 
 # -- paper identity (SHA-1; upgrade target: SHA-256) ---------------------------
 proc paperHash*(title: string; authors: seq[string];
@@ -257,7 +271,20 @@ proc hasReviewedPaper*(l: Ledger): bool =
   for _, p in l.papers:
     if not p.imported: return true
 
-proc validate*(l: Ledger; p: Paper): string =
+proc lockedFees*(l: Ledger; id: string; skip: PaperId = ""): int =
+  ## Fees reserved for `id`'s papers under review (as first author): paid
+  ## on acceptance, so they cannot be spent in the meantime.
+  for reg in l.pending:
+    if reg.paper.id != skip and reg.paper.authors.len > 0 and
+       reg.paper.authors[0] == id:
+      result += reg.paper.fee
+
+proc available*(l: Ledger; id: string; skip: PaperId = ""): int =
+  ## A balance minus the fees it has reserved (`skip`: a paper not to count,
+  ## e.g. the version a revision replaces).
+  l.balances.getOrDefault(id, 0) - l.lockedFees(id, skip)
+
+proc validate*(l: Ledger; p: Paper; replacing: PaperId = ""): string =
   ## Check a paper against the DAG. Returns "" if valid, else an error.
   if p.title.len == 0: return "empty title"
   if p.authors.len == 0: return "no authors"
@@ -274,8 +301,10 @@ proc validate*(l: Ledger; p: Paper): string =
   for a in p.authors:
     if not l.balances.hasKey(a):
       return "author has no identity on the ledger: " & a
-  if l.balances.getOrDefault(p.authors[0], 0) < p.fee:
-    return "insufficient coins: need " & $p.fee
+  if l.available(p.authors[0], replacing) < p.fee:
+    return "insufficient coins: the fee is " & formatCoins(p.fee) & ", " &
+           formatCoins(max(0, l.available(p.authors[0], replacing))) & " available (" &
+           "fees of papers under review are reserved)"
 
 ## True if a paper with this ID is already on the DAG.
 proc isCommitted*(l: Ledger; id: PaperId): bool = l.papers.hasKey(id)
@@ -606,7 +635,7 @@ proc revise*(l: var Ledger; r: Revision) =
     raise newException(LedgerError, "revision by a revoked key")
   if r.paper.authors.sorted != old.authors.sorted:
     raise newException(LedgerError, "a revision keeps the same authors")
-  let err = l.validate(r.paper)
+  let err = l.validate(r.paper, replacing = r.old)
   if err.len > 0: raise newException(LedgerError, err)
   if l.requireSignatures:
     let missing = l.missingSignoffs(r.paper)
@@ -932,13 +961,18 @@ proc commit*(l: var Ledger; reg: var Registration) =
   let citedPortion = p.fee * (100 - reviewerShare) div 100
   let reviewPortion = p.fee - citedPortion
   let edges = l.edgesOf(p)
+  if edges.len == 0 and citedPortion > 0:
+    # nothing on the DAG to pay (an inaugural paper citing only references
+    # not yet imported): the cited share goes to the common pool
+    l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + citedPortion
   if edges.len > 0 and citedPortion > 0:
     # each cited paper's share is split between its authors (authorShares:
     # half to first and last, half to the rest); an imported work's author
     # is paid through their ORCID iD (held until it declares a key), or into
     # the common pool without one
-    let share = citedPortion div edges.len
-    for pid in edges:
+    let perPaper = apportion(citedPortion, newSeq[int](edges.len).mapIt(1))
+    for e, pid in edges:
+      let share = perPaper[e]
       let cited = l.papers[pid]
       let shares = authorShares(cited.authors.len, share)
       var paid = 0
@@ -1005,19 +1039,6 @@ proc commit*(l: var Ledger; reg: var Registration) =
         discard l.drawCandidates(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
-proc formatCoins*(units: int): string =
-  ## Micro-coins as coins with decimals, trailing zeros dropped: "10",
-  ## "0.75", "-2.5".
-  let sign = if units < 0: "-" else: ""
-  let a = abs(units)
-  result = sign & $(a div coinUnit)
-  let frac = a mod coinUnit
-  if frac > 0:
-    var f = $frac
-    while f.len < 6: f = "0" & f
-    while f.len > 0 and f[^1] == '0': f.setLen f.len - 1
-    result.add "." & f
-
 proc newLedger*(initialSupply = 0; identities: seq[string] = @[]): Ledger =
   ## A fresh ledger; a genesis supply of `initialSupply` whole coins is split
   ## evenly among the founding identities (their starting stake against
@@ -1104,24 +1125,42 @@ proc blindCopy*(text: string): string =
     lines.add ln
   lines.join("\n")
 
-proc faucet*(l: var Ledger; toId: string) =
-  ## Give a small amount to a new identity (once). This is the bootstrap
-  ## mechanism so new authors can pay their first registration fee without
-  ## needing an invitation. Rate-limited by social norms (the faucet amount
-  ## is small enough that sybil attacks are not profitable).
+proc faucetText*(toId: string): string = "wkb-dag faucet\nkey " & toId
+
+proc faucet*(l: var Ledger; toId: string; signature = "") =
+  ## Give a small amount to a new identity so a new author can pay a first
+  ## fee. On a signed ledger: only to a declared, unrevoked key, claimed by
+  ## that key (`signature` over faucetText), and once per ORCID iD -- more
+  ## keys for one ORCID iD get nothing. The archive taking the record also
+  ## checks the key is on that ORCID record, so invented or borrowed ORCID
+  ## iDs get nothing (the ledger replays without network, so that check is
+  ## the archive's). On an unsigned (test) ledger: once per name.
   if l.balances.hasKey(toId):
     raise newException(LedgerError, "identity already exists: " & toId)
+  if l.requireSignatures:
+    if not l.declarations.hasKey(toId):
+      raise newException(LedgerError, "the faucet is for declared keys")
+    if l.isRevoked(toId):
+      raise newException(LedgerError, "the faucet is not for revoked keys")
+    if not verify(toId, faucetText(toId), signature):
+      raise newException(LedgerError, "a faucet claim must be signed by the key itself")
+    let orcid = l.declarations[toId].orcid
+    if orcid in l.faucetOrcids:
+      raise newException(LedgerError, "the faucet already paid this ORCID iD")
+    l.faucetOrcids.add orcid
   l.balances[toId] = faucetAmount
+  l.supply += faucetAmount                     # minted: the supply says so
 
 proc transfer*(l: var Ledger; fromId, toId: string; amount: int) =
   ## An existing member invites a new author by transferring coins.
   ## This is the onboarding mechanism: you need coins to register a
   ## paper, and you get coins by being cited or by invitation.
   if amount <= 0: raise newException(LedgerError, "amount must be positive")
-  let bal = l.balances.getOrDefault(fromId, 0)
-  if bal < amount:
-    raise newException(LedgerError, "insufficient balance: " & $bal & " < " & $amount)
-  l.balances[fromId] = bal - amount
+  if l.available(fromId) < amount:
+    raise newException(LedgerError, "insufficient balance: " &
+      formatCoins(max(0, l.available(fromId))) & " available (fees of papers under " &
+      "review are reserved), " & formatCoins(amount) & " asked")
+  l.balances[fromId] = l.balances.getOrDefault(fromId, 0) - amount
   l.balances[toId] = l.balances.getOrDefault(toId, 0) + amount
 
 # -- status edges: retraction, new version, correction, concern -------------

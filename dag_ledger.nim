@@ -761,9 +761,15 @@ proc extend*(app: var App) =
       if not dagReady: return "dag: no ledger"
       if args.len < 1: return "usage: dag-faucet <toId>"
       try:
-        ledger.faucet(args[0])
-        a.msg = "dag: faucet gave " & formatCoins(faucetAmount) & " coins to " & args[0] &
-                toArchives(faucetRecord(args[0]))
+        # on a signed ledger the faucet is claimed by the key itself, once
+        # per ORCID iD: `me` signs this machine's claim
+        let mine = args[0] == "me" or (loadMyIdentity() and args[0] == myIdentity.keyId)
+        let record = if mine and loadMyIdentity(): faucetClaim(myIdentity)
+                     else: faucetRecord(args[0])
+        let to = record["to"].getStr
+        ledger.faucet(to, record{"signature"}.getStr)
+        a.msg = "dag: faucet gave " & formatCoins(faucetAmount) & " coins to " & to &
+                toArchives(record)
         result = a.msg
       except LedgerError as e:
         result = "dag: " & e.msg)

@@ -276,6 +276,23 @@ that whole coins could not make (three reviewers' 30% of a 10-coin fee,
 a reproduced review's extra 20%) come out right. Shares are apportioned
 by largest remainder, so no unit is lost.
 
+*** When coins move
+- /Submission/ charges nothing; it reserves the fee from the first
+  author's balance (what they can still spend or reserve is their balance
+  minus the fees of their papers under review), so the fee is always there.
+- /Acceptance/ charges the fee to the first author and passes all of it
+  on: 70% to the cited papers (per paper, then half to their first and last
+  authors, half to the rest; imported works through their authors' ORCID
+  iDs), 30% to the reviewers (1.2 shares for a reproduced review). A paper
+  citing nothing on the DAG sends the 70% to the common pool. Splits are by
+  largest remainder: nothing is burned, nothing lost.
+- /Rejection, send-back, or a paper never finished/ costs nothing; a
+  revision does not pay again.
+- /The faucet/ mints 5 coins once per ORCID iD (not per key), claimed by
+  the key itself, and the archive pays it only when the key is on that
+  ORCID record, so invented or borrowed ORCID iDs get nothing. The supply
+  records the minting.
+
 *** Reviewers: anonymous during review, revealed after publication
 Anonymity protects the review while it happens: nobody, the authors
 included, should know who is reviewing a paper under review. Once the
