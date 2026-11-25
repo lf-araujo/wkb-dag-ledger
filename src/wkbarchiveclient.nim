@@ -19,6 +19,7 @@ type
     url*: string
     height*: int
     root*: string
+    reviewed*: bool            ## a paper has been reviewed on the DAG
 
 const
   timeoutMs = 5000              ## records, state, mail
@@ -72,7 +73,8 @@ proc callJson(url: string; httpMethod = HttpGet; body = "";
 
 proc state*(archive: string): ArchiveState =
   let j = callJson(archive & "/state")
-  ArchiveState(url: archive, height: j["height"].getInt, root: j["root"].getStr)
+  ArchiveState(url: archive, height: j["height"].getInt, root: j["root"].getStr,
+               reviewed: j{"reviewed"}.getBool)
 
 proc postRecord*(archive: string; record: JsonNode): string =
   ## Append a record; returns what the archive did. ArchiveError with
@@ -105,11 +107,14 @@ proc pullLedger*(archive: string): tuple[ledger: Ledger; height: int; root: stri
   result.height = records.len
   result.root = root
 
-proc lookupCitation*(archive: string; doi = ""; dagid = ""): string =
-  ## The DAG paper id a DOI or a dag id names on this archive, "" if none.
+proc lookupCitation*(archive: string; doi = ""; dagid = ""): tuple[paperId: string; reviewed: bool] =
+  ## The DAG paper a DOI or a dag id names on this archive, and whether it
+  ## was reviewed there (not imported); ("", false) if none.
   let q = if doi.len > 0: "doi=" & encodeUrl(doi) else: "dagid=" & encodeUrl(dagid)
-  try: callJson(archive & "/lookup?" & q)["paperId"].getStr
-  except ArchiveError: ""
+  try:
+    let j = callJson(archive & "/lookup?" & q)
+    (j["paperId"].getStr, j{"reviewed"}.getBool)
+  except ArchiveError: ("", false)
 
 proc keysFor*(archive, orcid: string): seq[string] =
   ## The keys declared for an ORCID iD on this archive (revoked ones left out).
