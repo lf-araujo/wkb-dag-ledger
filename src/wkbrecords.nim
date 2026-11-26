@@ -71,7 +71,7 @@ proc genesisRecord*(l: Ledger): JsonNode =
 
 proc declarationRecord*(d: Declaration): JsonNode =
   %*{"t": rkDeclaration, "orcid": d.orcid, "key": d.key, "issued": d.issued,
-     "ring": d.ring, "sig": d.sig}
+     "ring": d.ring, "tox": d.tox, "sig": d.sig}
 
 proc importRecord*(doi, title: string; authors: seq[string];
                    orcids: seq[string] = @[]): JsonNode =
@@ -180,7 +180,7 @@ proc strs(j: JsonNode; key: string): seq[string] =
 
 proc declarationOf*(j: JsonNode): Declaration =
   Declaration(orcid: j.str("orcid"), key: j.str("key"), issued: j.str("issued"),
-              ring: j{"ring"}.getStr, sig: j.str("sig"))
+              ring: j{"ring"}.getStr, tox: j{"tox"}.getStr, sig: j.str("sig"))
 
 proc revocationOf*(j: JsonNode): Revocation =
   Revocation(key: j.str("key"), issued: j.str("issued"), reason: j{"reason"}.getStr,

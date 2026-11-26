@@ -31,6 +31,7 @@ type
     key*: string            ## key id ("ed25519:<hex>")
     issued*: string         ## ISO date
     ring*: string           ## ring key id ("ristretto255:<hex>"), may be ""
+    tox*: string            ## Tox ID of the key's Cartouche (76 hex), may be ""
     sig*: string            ## hex signature over `declarationText`
 
   IdentityError* = object of CatchableError
@@ -134,10 +135,12 @@ proc declarationText*(d: Declaration): string =
   result = "wkb-dag declaration\norcid " & d.orcid & "\nkey " & d.key &
            "\nissued " & d.issued
   if d.ring.len > 0: result.add "\nring " & d.ring
+  if d.tox.len > 0: result.add "\ntox " & d.tox
 
-proc declare*(id: Identity; issued: string): Declaration =
+proc declare*(id: Identity; issued: string; tox = ""): Declaration =
+  ## `tox`: the Tox ID of this key's Cartouche, so peers can find it.
   result = Declaration(orcid: id.orcid, key: id.keyId, issued: issued,
-                       ring: id.ringKeyId)
+                       ring: id.ringKeyId, tox: tox)
   result.sig = id.sign(result.declarationText)
 
 proc valid*(d: Declaration): bool =

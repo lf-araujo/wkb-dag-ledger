@@ -27,7 +27,9 @@ type
 proc stateLeaves*(l: Ledger): seq[Leaf] =
   ## Every leaf of the state, sorted by key.
   for id, n in l.balances: result.add ("balance/" & id, $n)
-  for key, d in l.declarations: result.add ("key/" & key, d.orcid)
+  for key, d in l.declarations:
+    result.add ("key/" & key, d.orcid)
+    if d.tox.len > 0: result.add ("tox/" & key, d.tox)
   for id, p in l.papers:
     result.add ("paper/" & id, $paperRecord(p))
     if not p.imported: result.add ("committed/" & id, $l.committedAt.getOrDefault(id))
