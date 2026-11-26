@@ -558,3 +558,19 @@ proc trim*(p: var Peer; me: string; keep: HashSet[string]; witnesses: seq[string
     for e in p.feeds[author]: p.index.del e.hashOf
     p.feeds.del author
     p.waiting.del author
+
+# -- on the wire ----------------------------------------------------------------------------------
+
+proc toJson*(e: Entry): JsonNode =
+  %*{"author": e.author, "seq": e.seq, "prev": e.prev, "at": e.at,
+     "cites": e.cites, "body": e.body, "sig": e.sig}
+
+proc entryOf*(j: JsonNode): Entry =
+  ## An entry as sent; its signature is checked by `add`.
+  result = Entry(author: j{"author"}.getStr, seq: j{"seq"}.getInt, prev: j{"prev"}.getStr,
+                 at: j{"at"}.getBiggestInt.int64, body: j{"body"}, sig: j{"sig"}.getStr)
+  for c in j{"cites"}.getElems: result.cites.add c.getStr
+
+proc toJson*(f: ForkProof): JsonNode = %*{"a": f.a.toJson, "b": f.b.toJson}
+
+proc forkOf*(j: JsonNode): ForkProof = ForkProof(a: j{"a"}.entryOf, b: j{"b"}.entryOf)
