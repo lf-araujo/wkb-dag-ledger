@@ -212,12 +212,58 @@ block:
   syncPair(pw3, pa)
   syncPair(pw2, pa)
   syncPair(pw1, pa)
-  let (l, refused) = replayFinal(genesis, pa.finalItems(witnesses, 2))
+  let (l, refused) = replayFinal(genesis, pa.finalItems(witnesses, 2), witnesses, 2)
   check "a transfer from its owner's feed is applied",
     l.balances.getOrDefault(ben.keyId) == l.balances.getOrDefault(ana.keyId) + 10 * coinUnit
   check "the same transfer from another key's feed is refused",
     refused.len == 1 and refused[0][0].author == ben.keyId and "another key" in refused[0][1]
   check "final records carry the time they became final", l.now >= 3011
+
+# -- ORCID checks: a faucet claim waits for two witnesses' attestations ---------------------
+block:
+  let cara = newIdentity("0000-0001-5000-0007")
+  let dan = newIdentity("0000-0003-1415-9269")
+  var g = newLedger(100, @[ana.keyId])
+  g.requireSignatures = true
+  let genesis = genesisRecord(g)
+  var pc, pd, pw1, pw2, pw3: Peer
+  discard pc.write(cara, declarationRecord(cara.declare("2026-11-26")), at = 4000)
+  let claim = pc.write(cara, faucetClaim(cara), at = 4001)
+  discard pd.write(dan, declarationRecord(dan.declare("2026-11-26")), at = 4000)
+  let bad = pd.write(dan, faucetClaim(dan), at = 4001)
+  proc spread(ps: var seq[Peer]) =
+    for _ in 0 .. 1:
+      for i in 0 ..< ps.len - 1: syncPair(ps[i], ps[i + 1])
+      for i in countdown(ps.len - 1, 1): syncPair(ps[i], ps[i - 1])
+  var ps = @[pc, pd, pw1, pw2, pw3]
+  ps.spread
+  proc round(ps: var seq[Peer]; t: int64) =
+    discard ps[2].writeCheckpoint(w1, witnesses, at = t)
+    ps.spread
+    discard ps[3].writeCheckpoint(w2, witnesses, at = t + 1)
+    ps.spread
+    discard ps[4].writeCheckpoint(w3, witnesses, at = t + 2)
+    ps.spread
+  ps.round(4010)
+  var (l, refused) = replayFinal(genesis, ps[0].finalItems(witnesses, 2), witnesses, 2)
+  check "a final faucet claim without attestations pays nothing yet",
+    not l.balances.hasKey(cara.keyId) and refused.len == 0
+  # two witnesses find cara's ORCID record in order, and dan's without a work
+  discard ps[2].attest(w1, claim.hashOf, ok = true, at = 4020)
+  discard ps[3].attest(w2, claim.hashOf, ok = true, at = 4021)
+  discard ps[2].attest(w1, bad.hashOf, ok = false, at = 4022, note = "no published work")
+  discard ps[3].attest(w2, bad.hashOf, ok = false, at = 4023, note = "no published work")
+  ps.spread
+  ps.round(4030)
+  (l, refused) = replayFinal(genesis, ps[0].finalItems(witnesses, 2), witnesses, 2)
+  check "two attestations pay the claim", l.balances.getOrDefault(cara.keyId) == faucetAmount
+  check "two refusals refuse it", not l.balances.hasKey(dan.keyId) and
+    refused.len == 1 and refused[0][0].hash == bad.hashOf
+  var alike = true
+  for p in ps:
+    let (l2, _) = replayFinal(genesis, p.finalItems(witnesses, 2), witnesses, 2)
+    if l2.balances != l.balances: alike = false
+  check "every peer builds the same ledger", alike
 
 if fails > 0:
   echo $fails, " FAILURES"

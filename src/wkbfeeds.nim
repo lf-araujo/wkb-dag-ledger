@@ -26,6 +26,7 @@ import wkbdag, wkbidentity, wkbrecords
 
 const
   rkCheckpoint* = "dag-checkpoint"
+  rkAttest* = "dag-attest"   ## a witness's result of checking a record against ORCID
   maxAhead* = 3600'i64        ## an entry's clock may run this far ahead of ours
 
 type
@@ -347,6 +348,27 @@ proc isFinalLoose*(p: Peer; hash: string; witnesses: seq[string]; quorum: int): 
   for it in p.finalItems(witnesses, quorum):
     if it.hash == hash: return true
 
+# -- attestations: checks against ORCID ------------------------------------------------------
+# A faucet claim and a preprint depend on ORCID records, which change over
+# time, so peers checking them at different moments could disagree. The
+# witnesses check them when they first meet them and write the result in
+# their own feed; the ledger decides from those attestations, which do not
+# change. A record that needs them takes effect where a quorum of witnesses
+# have attested it (in the final order), or is refused if a quorum say no.
+
+proc needsAttestation*(record: JsonNode; requireSignatures: bool): bool =
+  ## Faucet claims (the key on its ORCID record, a published work there) and
+  ## preprints (each author's key on their ORCID record), on signed ledgers.
+  requireSignatures and record{"t"}.getStr in [rkFaucet, rkPreprint]
+
+proc attestBody*(entry: string; ok: bool; note = ""): JsonNode =
+  %*{"t": rkAttest, "entry": entry, "ok": ok, "note": note}
+
+proc attest*(p: var Peer; witness: Identity; entry: string; ok: bool; at: int64;
+             note = ""): Entry =
+  ## A witness records the result of its ORCID checks on entry `entry`.
+  p.write(witness, attestBody(entry, ok, note), at, @[entry])
+
 # -- the ledger from final records ----------------------------------------------------------
 
 proc payerOf(record: JsonNode): string =
@@ -360,28 +382,59 @@ proc payerOf(record: JsonNode): string =
   of rkFaucet: record{"to"}.getStr
   else: ""
 
-proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]):
-    tuple[ledger: Ledger; refused: seq[(FinalItem, string)]] =
+proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[string];
+                  quorum: int): tuple[ledger: Ledger; refused: seq[(FinalItem, string)]] =
   ## The ledger the final records describe: genesis (fixed for the network),
   ## then every final record in order, each stamped with the time it became
   ## final. A record the ledger refuses stays where it is and changes nothing.
+  ## A record that needs attestations waits for a quorum of them (see above).
   discard result.ledger.applyRecord(genesis, first = true)
-  for it in items:
-    let payer = it.record.payerOf
-    let why =
-      if it.author.len == 0 and it.record{"t"}.getStr != rkReview:
-        "only an anonymous review travels outside a feed"
-      elif payer.len > 0 and payer != treasuryId and payer != it.author:
-        "spends coins of " & payer & " from another key's feed"
-      elif payer == treasuryId and it.author notin result.ledger.funders:
-        "spends the treasury from a feed that is not a funder's"
-      else: ""
-    if why.len > 0:
-      result.refused.add (it, why)
+  var yes, no: Table[string, seq[string]]       # entry -> witnesses that said so
+  var held: Table[string, FinalItem]            # waiting for attestations
+  var queue: seq[FinalItem]
+  for it0 in items:
+    queue.setLen 0
+    if it0.record{"t"}.getStr == rkAttest:
+      if it0.author in witnesses:
+        let target = it0.record{"entry"}.getStr
+        var t = if it0.record{"ok"}.getBool: yes.getOrDefault(target) else: no.getOrDefault(target)
+        if it0.author notin t: t.add it0.author
+        if it0.record{"ok"}.getBool: yes[target] = t else: no[target] = t
+        if held.hasKey(target):
+          var waiting = held[target]
+          if t.len >= quorum:
+            held.del target
+            if it0.record{"ok"}.getBool:
+              waiting.at = it0.at
+              queue.add waiting
+            else:
+              result.refused.add (waiting, "a majority of witnesses found it fails the ORCID checks")
+      if queue.len == 0: continue
+    elif it0.record.needsAttestation(result.ledger.requireSignatures) and
+         yes.getOrDefault(it0.hash).len < quorum:
+      if no.getOrDefault(it0.hash).len >= quorum:
+        result.refused.add (it0, "a majority of witnesses found it fails the ORCID checks")
+      else:
+        held[it0.hash] = it0
       continue
-    var r = it.record.copy
-    r["at"] = %max(it.at, result.ledger.now)
-    try:
-      discard result.ledger.applyRecord(r, first = false)
-    except LedgerError, KeyError, ValueError:
-      result.refused.add (it, getCurrentExceptionMsg())
+    else:
+      queue.add it0
+    for it in queue:
+      let payer = it.record.payerOf
+      let why =
+        if it.author.len == 0 and it.record{"t"}.getStr != rkReview:
+          "only an anonymous review travels outside a feed"
+        elif payer.len > 0 and payer != treasuryId and payer != it.author:
+          "spends coins of " & payer & " from another key's feed"
+        elif payer == treasuryId and it.author notin result.ledger.funders:
+          "spends the treasury from a feed that is not a funder's"
+        else: ""
+      if why.len > 0:
+        result.refused.add (it, why)
+        continue
+      var r = it.record.copy
+      r["at"] = %max(it.at, result.ledger.now)
+      try:
+        discard result.ledger.applyRecord(r, first = false)
+      except LedgerError, KeyError, ValueError:
+        result.refused.add (it, getCurrentExceptionMsg())
