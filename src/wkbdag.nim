@@ -45,6 +45,9 @@ const
   preprintFee* = 1 * coinUnit  ## posting a preprint: to the treasury
   preprintsPerMonth* = 10      ## preprints a first author may post in 30 days
   monthSeconds* = 2_592_000'i64          ## 30 days
+  daySeconds* = 86_400'i64
+  defaultReviewDays* = 21                ## the review window: drawn reviewers have
+                                         ## this long before the draw may widen
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   defaultCouncilSeats* = 25
@@ -142,6 +145,9 @@ type
                                 ## revision will keep its original's seed)
     height*: int                ## ledger height (`order.len`) the draw used
     extensions*: int            ## extension draws so far
+    drawnAt*: int64             ## when the current review window opened (the
+                                ## draw, its latest extension, or the latest
+                                ## revision); 0 while waiting for a pool
     candidates*: seq[string]    ## the drawn candidate set; empty = waiting
     byField*: bool              ## drawn from the paper's field, not everyone
     trustAt*: int               ## endorsements on the ledger when drawn (the
@@ -241,6 +247,7 @@ type
     byRule*: bool                        ## reviewers drawn by rule, not volunteers
     drawSize*: int                       ## K, candidates per draw
     drawMin*: int                        ## minimum pool after conflicts
+    reviewDays*: int                     ## the review window, in days
     fieldMin*: int                       ## FIELD_MIN (0: never route by field)
     endorsements*: seq[Endorsement]      ## in the order recorded
     trustFloor*: int64                   ## least IDEBT trust to be drawn (in
@@ -593,6 +600,7 @@ proc drawCandidates*(l: Ledger; reg: var Registration): bool =
   if order.len < l.drawMin:
     reg.candidates.setLen 0
     return false
+  if reg.candidates.len == 0: reg.drawnAt = l.now     # the review window opens
   reg.height = height
   reg.candidates = order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
   reg.byField = l.routedByField(reg.paper, height, reg.trustAt)
@@ -615,8 +623,32 @@ proc extendDraw*(l: var Ledger; paperId: PaperId) =
         raise newException(LedgerError, "not drawn yet (waiting for a larger pool)")
       inc l.pending[i].extensions
       discard l.drawCandidates(l.pending[i])
+      l.pending[i].drawnAt = l.now                     # a new window opens
       return
   raise newException(LedgerError, "no pending registration for " & paperId)
+
+proc reviewWindow*(l: Ledger): int64 =
+  ## The review window in seconds (`reviewDays`, 21 days by default).
+  int64(if l.reviewDays > 0: l.reviewDays else: defaultReviewDays) * daySeconds
+
+proc reviewDue*(reg: Registration; l: Ledger): int64 =
+  ## When the current review window closes; 0 while the paper waits for a
+  ## pool (no window yet).
+  if reg.candidates.len == 0: 0'i64 else: reg.drawnAt + l.reviewWindow
+
+proc whyNotExtend*(l: Ledger; paperId: PaperId): string =
+  ## "" when the draw of `paperId` may widen now: it is pending and drawn,
+  ## its review window has closed, and it has fewer than `minReviewers`
+  ## reviews. Otherwise why not. (The rule `dag-extend` records obey, so
+  ## any author's editor may post one when the deadline passes: a second
+  ## one finds the new window open and is refused.)
+  for reg in l.pending:
+    if reg.paper.id != paperId: continue
+    if reg.candidates.len == 0: return "not drawn yet (waiting for a larger pool)"
+    if reg.reviews.len >= minReviewers: return "it has its reviews"
+    if l.now < reg.reviewDue(l): return "the review window is still open"
+    return ""
+  "no pending registration for " & paperId
 
 proc candidatesOf*(l: Ledger; paperId: PaperId): seq[string] =
   ## The current candidate set of a pending paper (empty: waiting, or
@@ -685,6 +717,8 @@ proc revise*(l: var Ledger; r: Revision) =
   l.pending[i].responses.add r.response
   inc l.pending[i].revision
   l.pending[i].paper = r.paper
+  if l.pending[i].candidates.len > 0:
+    l.pending[i].drawnAt = l.now           # the reviewers get a new window
 
 proc historyText*(paperId: PaperId; address: string; publication = ""): string =
   result = "wkb-dag history\npaper " & paperId & "\ndocument " & address
@@ -1190,6 +1224,7 @@ proc newLedger*(initialSupply = 0; identities: seq[string] = @[];
   result.founders = identities
   result.drawSize = defaultDrawSize
   result.drawMin = defaultDrawMin
+  result.reviewDays = defaultReviewDays
   result.fieldMin = defaultFieldMin
   if identities.len > 0 and initialSupply > 0:
     let shares = apportion(initialSupply * coinUnit, newSeq[int](identities.len).mapIt(1))

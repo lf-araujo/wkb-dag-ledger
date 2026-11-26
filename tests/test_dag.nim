@@ -3,7 +3,7 @@
 ##   nim c -r --hints:off src/test_dag.nim
 
 import std/[strutils, tables, sequtils]
-import wkbdag
+import wkbdag, wkbrecords
 import wkbbib
 
 var fails = 0
@@ -463,6 +463,32 @@ block:
   var forged = l.pending[0]
   forged.candidates[0] = outsider
   check "a swapped candidate fails verification", not l.verifyDraw(forged)
+
+  # the review window: a dag-extend record is taken only once it has closed
+  # with fewer than three reviews, and an extension opens a new one
+  let opened = l.pending[0].drawnAt
+  check "the extension opened a window", opened == l.now
+  check "window closes after 21 days",
+    l.pending[0].reviewDue(l) == opened + 21 * daySeconds
+  check "early extension refused", l.whyNotExtend(p.id).len > 0
+  var early = l
+  try:
+    discard early.applyRecord(extendRecord(p.id), first = false)
+    check "early dag-extend record refused", false
+  except LedgerError:
+    check "early dag-extend record refused", true
+  l.now = opened + 21 * daySeconds
+  check "extension allowed when the window closes", l.whyNotExtend(p.id) == ""
+  let before = l.pending[0].candidates.len
+  discard l.applyRecord(extendRecord(p.id), first = false)
+  check "dag-extend record widens the draw", l.pending[0].candidates.len > before
+  check "a second record for the same deadline refused",
+    l.whyNotExtend(p.id) == "the review window is still open"
+  l.now += 21 * daySeconds
+  for c in l.pending[0].candidates[1 ..< 3]:
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: c, verdict: rvAccept))
+  check "no extension once three have reviewed",
+    l.whyNotExtend(p.id) == "it has its reviews"
 
 block:
   var l = newLedger(300, @["a@tox", "b@tox", "c@tox"])

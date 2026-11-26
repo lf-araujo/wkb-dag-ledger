@@ -120,11 +120,14 @@ proc lookupCitation*(archive: string; doi = ""; dagid = ""):
   except ArchiveError: ("", false, "", "")
 
 proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committed: bool;
-                                               history: string] =
+                                               history: string; due: int64] =
   ## The review records of a paper on this archive, whether it is
-  ## committed, and its published review history ("" until there is one).
+  ## committed, its published review history ("" until there is one), and
+  ## when its review window closes (Unix seconds; 0 when not under review
+  ## or not drawn yet).
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
-  (j["reviews"].getElems, j{"committed"}.getBool, j{"history"}.getStr)
+  (j["reviews"].getElems, j{"committed"}.getBool, j{"history"}.getStr,
+   j{"due"}.getBiggestInt(0).int64)
 
 proc publicationOf*(archive, paperId: string): string =
   ## The archive address of a published paper's page (the text with its

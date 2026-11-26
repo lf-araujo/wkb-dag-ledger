@@ -62,6 +62,7 @@ proc genesisRecord*(l: Ledger): JsonNode =
      "founders": l.founders,
      "requireSignatures": l.requireSignatures, "byRule": l.byRule,
      "drawSize": l.drawSize, "drawMin": l.drawMin, "fieldMin": l.fieldMin,
+     "reviewDays": l.reviewDays,
      "trustFloor": l.trustFloor, "funders": l.funders, "funderQuorum": l.funderQuorum,
      "funderAllocation": l.balances.getOrDefault(treasuryId) div coinUnit,
      "councilSeats": l.councilSeats, "councilQuorum": l.councilQuorum,
@@ -249,6 +250,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     g.byRule = j{"byRule"}.getBool
     g.drawSize = j{"drawSize"}.getInt(defaultDrawSize)
     g.drawMin = j{"drawMin"}.getInt(defaultDrawMin)
+    g.reviewDays = j{"reviewDays"}.getInt(defaultReviewDays)
     g.fieldMin = j{"fieldMin"}.getInt(defaultFieldMin)
     g.trustFloor = j{"trustFloor"}.getBiggestInt(0)
     g.councilSeats = j{"councilSeats"}.getInt(defaultCouncilSeats)
@@ -336,6 +338,8 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     "revoked " & r.key
   of rkExtend:
     let pid = j.str("paperId")
+    let why = l.whyNotExtend(pid)
+    if why.len > 0: raise newException(LedgerError, "draw not widened: " & why)
     l.extendDraw(pid)
     "extended draw of " & pid
   else:

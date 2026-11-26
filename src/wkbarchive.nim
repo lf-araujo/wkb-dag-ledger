@@ -44,7 +44,8 @@
 ##                                       reviewer pseudonym (and their seeds)
 ##   GET    /lookup?doi=DOI | ?dagid=ID  the committed paper a citation names
 ##   GET    /reviews?paper=ID            the review records of a paper (pending
-##                                       or committed), from the log
+##                                       or committed), from the log, and when
+##                                       its review window closes ("due")
 ##   PUT    /blobs/HASH                  store bytes whose BLAKE2b-256 is HASH
 ##   GET    /blobs/HASH                  the bytes (application/octet-stream)
 ##   HEAD   /blobs/HASH                  200 if held, 404 if not
@@ -260,6 +261,7 @@ proc candidacies(a: Archive; key: string): JsonNode =
       entry["height"] = %reg.height
       entry["candidates"] = %reg.candidates
       entry["revision"] = %reg.revision
+      entry["due"] = %reg.reviewDue(a.ledger)
       entry["byField"] = %reg.byField
       entry["warnings"] = %a.ledger.citationWarnings(reg.paper)
       entry["response"] = %(if reg.responses.len > 0: reg.responses[^1] else: "")
@@ -353,11 +355,18 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
         let bar = slot.find('|')
         if bar > 0 and slot[0 ..< bar] == pid:
           revealed[slot[bar + 1 .. ^1]] = %*{"key": key, "orcid": a.ledger.orcidOf(key)}
+      var due = 0'i64                     # when the review window closes
+      var extensions = 0
+      for reg in a.ledger.pending:
+        if reg.paper.id == pid:
+          due = reg.reviewDue(a.ledger)
+          extensions = reg.extensions
       var unclaimed = 0                   # reviewers' shares still held
       for slot in a.ledger.heldReviews.keys:
         if slot.startsWith(pid & "|"): inc unclaimed
       await req.jsonReply(Http200, %*{"paper": pid, "committed": committed,
                                       "unclaimed": unclaimed,
+                                      "due": due, "extensions": extensions,
                                       "reviews": reviews,
                                       "history": a.ledger.histories.getOrDefault(pid),
                                       "publication": a.ledger.publications.getOrDefault(pid),
