@@ -1,0 +1,165 @@
+## Feeds, fork proofs, witness checkpoints and finality, with several peers
+## in memory (no network).
+##   nim c -r --hints:off --path:src tests/test_feeds.nim
+
+import std/[json, random, tables]
+import wkbidentity, wkbfeeds
+
+var fails = 0
+template check(name: string; cond: bool) =
+  if cond: echo "ok   ", name
+  else: echo "FAIL ", name; inc fails
+
+proc rec(kind, text: string): JsonNode = %*{"t": kind, "text": text}
+
+let ana = newIdentity("0000-0002-1825-0097")
+let ben = newIdentity("0000-0002-1694-233X")
+let w1 = newIdentity("0000-0001-5109-3700")
+let w2 = newIdentity("0000-0002-9079-593X")
+let w3 = newIdentity("0000-0003-1419-2405")
+let witnesses = @[w1.keyId, w2.keyId, w3.keyId]
+
+# -- an entry and its signature --------------------------------------------------------
+block:
+  var a: Peer
+  let e1 = a.write(ana, rec("dag-paper", "one"), at = 100)
+  check "a first entry has no previous", e1.seq == 1 and e1.prev == ""
+  let e2 = a.write(ana, rec("dag-signoff", "two"), at = 101, cites = @[e1.hashOf])
+  check "the second chains to the first", e2.seq == 2 and e2.prev == e1.hashOf
+  var b: Peer
+  check "another peer takes it", b.add(e1) == arAdded and b.add(e2) == arAdded
+  check "and only once", b.add(e2) == arDuplicate
+  var forged = e2
+  forged.body = rec("dag-signoff", "changed")
+  var c: Peer
+  discard c.add(e1)
+  check "a changed body breaks the signature", c.add(forged) == arRefused
+  var early = a.write(ana, rec("dag-x", "back"), at = 50)
+  var d: Peer
+  discard d.add(e1)
+  discard d.add(e2)
+  check "a clock that runs backwards is refused", d.add(early) == arRefused
+  var e: Peer
+  let ahead = Entry(author: ben.keyId, seq: 1, at: 100_000, body: rec("dag-x", "future"))
+  var signed = ahead
+  signed.sig = ben.sign(signed.entryText)
+  check "a clock far ahead of ours is refused", e.add(signed, now = 1000) == arRefused
+
+# -- out of order ---------------------------------------------------------------------
+block:
+  var a, b: Peer
+  let e1 = a.write(ana, rec("dag-x", "1"), at = 1)
+  let e2 = a.write(ana, rec("dag-x", "2"), at = 2)
+  let e3 = a.write(ana, rec("dag-x", "3"), at = 3)
+  check "an entry past a gap waits", b.add(e3) == arWaiting and b.head(ana.keyId) == 0
+  discard b.add(e1)
+  check "still waiting for the second", b.head(ana.keyId) == 1
+  discard b.add(e2)
+  check "the gap filled, the waiting entry follows", b.head(ana.keyId) == 3
+
+# -- forks ------------------------------------------------------------------------------
+block:
+  var honest, liar, other: Peer
+  let e1 = liar.write(ana, rec("dag-x", "1"), at = 1)
+  discard honest.add(e1)
+  let spendA = liar.write(ana, rec("dag-transfer", "5 coins to ben"), at = 2)
+  var twin: Peer
+  discard twin.add(e1)
+  let spendB = twin.write(ana, rec("dag-transfer", "the same 5 coins to sam"), at = 2)
+  check "two entries at one position", spendA.seq == spendB.seq and spendA.hashOf != spendB.hashOf
+  discard honest.add(spendA)
+  check "the second is a fork", honest.add(spendB) == arFork
+  check "the key is frozen from the fork on",
+    honest.forks.hasKey(ana.keyId) and honest.head(ana.keyId) == 1
+  let later = liar.write(ana, rec("dag-x", "after"), at = 3)
+  check "entries after the fork are ignored", honest.add(later) == arFrozen
+  check "the proof checks out", honest.forks[ana.keyId].verifyFork
+  discard other.add(e1)
+  discard other.add(spendA)
+  syncPair(honest, other)
+  check "a peer that never saw the twin takes the proof",
+    other.forks.hasKey(ana.keyId) and other.head(ana.keyId) == 1
+  var bogus = ForkProof(a: spendA, b: spendA)
+  var clean: Peer
+  check "a proof of one entry twice is not a fork", not clean.addFork(bogus)
+
+# -- gossip: five peers end up with the same feeds -------------------------------------
+var peers = newSeq[Peer](5)
+let authors = [ana, ben, w1, w2, w3]
+block:
+  randomize(7)
+  var clock = 1000'i64
+  for round in 0 ..< 6:
+    for i, id in authors:
+      inc clock
+      discard peers[i].write(id, rec("dag-x", $i & "." & $round), at = clock)
+    for _ in 0 ..< 4:
+      let i = rand(4)
+      var j = rand(4)
+      if j == i: j = (i + 1) mod 5
+      syncPair(peers[i], peers[j])
+  for i in 0 ..< 4: syncPair(peers[i], peers[i + 1])
+  for i in countdown(4, 1): syncPair(peers[i], peers[i - 1])
+  var same = true
+  for p in peers:
+    if p.heads != peers[0].heads: same = false
+  check "after gossip every peer holds every feed", same and peers[0].heads.len == 5 and
+    peers[0].head(ana.keyId) == 6
+
+# -- witnesses: final at two of three ----------------------------------------------------
+block:
+  # ana submits a paper; ben signs off on it, citing it
+  let paper = peers[0].write(ana, rec("dag-paper", "the paper"), at = 2000)
+  syncPair(peers[0], peers[1])
+  let signoff = peers[1].write(ben, rec("dag-signoff", "on the paper"), at = 2001,
+                               cites = @[paper.hashOf])
+  syncPair(peers[1], peers[0])
+  check "not final before any checkpoint",
+    not peers[0].isFinal(ana.keyId, paper.seq, witnesses, 2)
+  # the first witness sees both
+  syncPair(peers[0], peers[2])
+  discard peers[2].writeCheckpoint(w1, at = 2010)
+  syncPair(peers[2], peers[0])
+  check "one witness is not enough", not peers[0].isFinal(ana.keyId, paper.seq, witnesses, 2)
+  # the second witness too
+  syncPair(peers[0], peers[3])
+  discard peers[3].writeCheckpoint(w2, at = 2011)
+  syncPair(peers[3], peers[0])
+  check "two of three make it final",
+    peers[0].isFinal(ana.keyId, paper.seq, witnesses, 2) and
+    peers[0].isFinal(ben.keyId, signoff.seq, witnesses, 2)
+  # an anonymous review: loose, then covered by checkpoints
+  let review = %*{"t": "dag-review", "verdict": "accept", "ring": "…"}
+  let rh = peers[4].addLoose(review)
+  syncPair(peers[4], peers[2])
+  syncPair(peers[4], peers[3])
+  discard peers[2].writeCheckpoint(w1, at = 2020)
+  discard peers[3].writeCheckpoint(w2, at = 2021)
+  for i in 0 ..< 4: syncPair(peers[i], peers[i + 1])
+  for i in countdown(4, 1): syncPair(peers[i], peers[i - 1])
+  check "a loose review becomes final the same way", peers[0].isFinalLoose(rh, witnesses, 2)
+  check "and belongs to no feed", not peers[0].index.hasKey(rh)
+  # every peer orders the final entries alike
+  let order0 = peers[0].finalOrder(witnesses, 2)
+  var alike = true
+  for p in peers:
+    let o = p.finalOrder(witnesses, 2)
+    if o.len != order0.len: alike = false
+    else:
+      for k in 0 ..< o.len:
+        if o[k].hashOf != order0[k].hashOf: alike = false
+  check "every peer computes the same final order", alike and order0.len > 0
+  var paperAt, signoffAt = -1
+  for k, e in order0:
+    if e.hashOf == paper.hashOf: paperAt = k
+    if e.hashOf == signoff.hashOf: signoffAt = k
+  check "a sign-off comes after the paper it cites", paperAt >= 0 and signoffAt > paperAt
+  var checkpointsIn = false
+  for e in order0:
+    if e.body{"t"}.getStr == rkCheckpoint: checkpointsIn = true
+  check "checkpoints are not ledger records", not checkpointsIn
+
+if fails > 0:
+  echo $fails, " FAILURES"
+  quit 1
+echo "all ok"
