@@ -21,8 +21,8 @@
 ## This module knows nothing of Tox; peers here are values in memory, and
 ## `syncPair` stands in for what the Tox peer will send.
 
-import std/[algorithm, json, sequtils, sets, tables]
-import wkbidentity, wkbrecords
+import std/[algorithm, json, sets, tables]
+import wkbdag, wkbidentity, wkbrecords
 
 const
   rkCheckpoint* = "dag-checkpoint"
@@ -185,6 +185,25 @@ proc syncPair*(a, b: var Peer) =
     if not a.loose.hasKey(h): a.loose[h] = r
 
 # -- checkpoints and finality ------------------------------------------------------------
+# A witness's checkpoint cites the latest checkpoints of the other witnesses
+# it holds, so the witnesses' checkpoints form a small DAG of their own. They
+# are put in one order (dependencies first, ties by hash). A checkpoint is
+# stable once a quorum of witnesses have it in their history; only stable
+# checkpoints count, taken in order and stopping at the first unstable one.
+# A record takes its place at the first counted checkpoint in whose history a
+# quorum of witnesses cover it, so a record that arrives late lands after
+# everything already final, and nothing already final moves.
+
+type
+  FinalItem* = object
+    ## A final record, in the ledger's order.
+    record*: JsonNode         ## the record as the ledger applies it
+    author*: string           ## its feed's key ("" for a loose record)
+    hash*: string             ## entry or loose hash
+    at*: int64                ## when it became final: the checkpoint's clock
+    checkpoint*: string       ## hash of the checkpoint that made it final
+
+proc isCheckpoint(e: Entry): bool = e.body{"t"}.getStr == rkCheckpoint
 
 proc checkpointBody*(p: Peer): JsonNode =
   ## What a witness holds now: every feed's head and every loose record.
@@ -198,60 +217,171 @@ proc checkpointBody*(p: Peer): JsonNode =
   ls.sort
   %*{"t": rkCheckpoint, "heads": hs, "loose": ls}
 
-proc writeCheckpoint*(p: var Peer; witness: Identity; at: int64): Entry =
-  ## A witness records what it holds, in its own feed.
-  p.write(witness, p.checkpointBody, at)
+proc latestCheckpoint(p: Peer; witness: string): string =
+  let f = p.feeds.getOrDefault(witness)
+  for i in countdown(f.len - 1, 0):
+    if f[i].isCheckpoint: return f[i].hashOf
 
-proc covers(cp: JsonNode; author: string; seq: int): bool =
-  cp{"heads"}{author}.getInt(0) >= seq
+proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string];
+                      at: int64): Entry =
+  ## A witness records what it holds, in its own feed, citing the other
+  ## witnesses' latest checkpoints.
+  var cites: seq[string]
+  for w in witnesses:
+    if w != witness.keyId:
+      let h = p.latestCheckpoint(w)
+      if h.len > 0: cites.add h
+  p.write(witness, p.checkpointBody, at, cites)
 
-proc coveredBy*(p: Peer; author: string; seq: int; witnesses: seq[string]): seq[string] =
-  ## The witnesses whose checkpoints (as held here) include entry `seq` of `author`.
+proc topo(items: Table[string, Entry]; tie: proc(a, b: Entry): int): seq[Entry] =
+  ## Dependencies first (previous entry of the feed, cited entries), ties by `tie`.
+  var done: HashSet[string]
+  while done.len < items.len:
+    var ready: seq[Entry]
+    for h, e in items:
+      if h in done: continue
+      var ok = e.prev.len == 0 or not items.hasKey(e.prev) or e.prev in done
+      for c in e.cites:
+        if items.hasKey(c) and c notin done: ok = false
+      if ok: ready.add e
+    if ready.len == 0: break
+    ready.sort(tie)
+    result.add ready[0]
+    done.incl ready[0].hashOf
+
+proc byHash(a, b: Entry): int = cmp(a.hashOf, b.hashOf)
+proc byClock(a, b: Entry): int =
+  result = cmp(a.at, b.at)
+  if result == 0: result = cmp(a.hashOf, b.hashOf)
+
+proc checkpoints*(p: Peer; witnesses: seq[string]): seq[Entry] =
+  ## Every witness checkpoint held, in the order every peer computes alike.
+  var cps: Table[string, Entry]
   for w in witnesses:
     for e in p.feeds.getOrDefault(w):
-      if e.body{"t"}.getStr == rkCheckpoint and e.body.covers(author, seq):
-        result.add w
+      if e.isCheckpoint: cps[e.hashOf] = e
+  topo(cps, byHash)
+
+proc history(p: Peer; cps: Table[string, Entry]; c: string): HashSet[string] =
+  ## `c` and every checkpoint before it: its feed's earlier checkpoints and
+  ## those it cites, transitively.
+  var todo = @[c]
+  while todo.len > 0:
+    let h = todo.pop
+    if h in result or not cps.hasKey(h): continue
+    result.incl h
+    let e = cps[h]
+    for c2 in e.cites: todo.add c2
+    let (author, seq) = (e.author, e.seq)
+    let f = p.feeds.getOrDefault(author)
+    for i in countdown(seq - 2, 0):
+      if f[i].isCheckpoint:
+        todo.add f[i].hashOf
         break
+
+proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
+  ## Every final record (feed entries and loose records, checkpoints left
+  ## out), in the ledger's order.
+  let order = p.checkpoints(witnesses)
+  var cps: Table[string, Entry]
+  for e in order: cps[e.hashOf] = e
+  var hist: Table[string, HashSet[string]]
+  for e in order: hist[e.hashOf] = p.history(cps, e.hashOf)
+  # stable: a quorum of witnesses have it in some checkpoint's history
+  proc stable(h: string): bool =
+    var ws: HashSet[string]
+    for e in order:
+      if h in hist[e.hashOf]: ws.incl e.author
+    ws.len >= quorum
+  var placed: HashSet[string]
+  var clock = 0'i64
+  for c in order:
+    if not stable(c.hashOf): break
+    # per witness, the highest head and the loose records within c's history
+    var tops: Table[string, Table[string, int]]
+    var looseBy: Table[string, HashSet[string]]
+    for h in hist[c.hashOf]:
+      let cp = cps[h]
+      var t = tops.getOrDefault(cp.author)
+      for author, n in cp.body{"heads"}.getFields:
+        t[author] = max(t.getOrDefault(author), n.getInt)
+      tops[cp.author] = t
+      var l = looseBy.getOrDefault(cp.author)
+      for x in cp.body{"loose"}.getElems: l.incl x.getStr
+      looseBy[cp.author] = l
+    clock = max(clock, c.at)
+    # feed entries a quorum covers here, not placed before
+    var batch: Table[string, Entry]
+    for author, f in p.feeds:
+      var heights: seq[int]
+      for _, t in tops: heights.add t.getOrDefault(author)
+      heights.sort(Descending)
+      let upto = if heights.len >= quorum: min(heights[quorum - 1], f.len) else: 0
+      for e in f[0 ..< upto]:
+        if not e.isCheckpoint and e.hashOf notin placed: batch[e.hashOf] = e
+    for e in topo(batch, byClock):
+      result.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
+                           at: clock, checkpoint: c.hashOf)
+      placed.incl e.hashOf
+    # loose records a quorum holds here
+    var loose: seq[string]
+    for h, _ in p.loose:
+      if h in placed: continue
+      var n = 0
+      for _, l in looseBy:
+        if h in l: inc n
+      if n >= quorum: loose.add h
+    loose.sort
+    for h in loose:
+      result.add FinalItem(record: p.loose[h], hash: h, at: clock, checkpoint: c.hashOf)
+      placed.incl h
 
 proc isFinal*(p: Peer; author: string; seq: int; witnesses: seq[string]; quorum: int): bool =
-  p.coveredBy(author, seq, witnesses).len >= quorum
+  let f = p.feeds.getOrDefault(author)
+  if seq < 1 or seq > f.len: return false
+  let h = f[seq - 1].hashOf
+  for it in p.finalItems(witnesses, quorum):
+    if it.hash == h: return true
 
 proc isFinalLoose*(p: Peer; hash: string; witnesses: seq[string]; quorum: int): bool =
-  var n = 0
-  for w in witnesses:
-    for e in p.feeds.getOrDefault(w):
-      if e.body{"t"}.getStr == rkCheckpoint and hash in e.body{"loose"}.getElems.mapIt(it.getStr):
-        inc n
-        break
-  n >= quorum
+  for it in p.finalItems(witnesses, quorum):
+    if it.hash == hash: return true
 
-proc finalOrder*(p: Peer; witnesses: seq[string]; quorum: int): seq[Entry] =
-  ## Every final entry, in an order any peer holding the same entries
-  ## computes alike: an entry comes after the previous entry of its feed and
-  ## after every entry it cites; among the entries ready at each step, the
-  ## earliest clock goes first, then the lowest hash. (Checkpoints themselves
-  ## are not records of the ledger and are left out.)
-  var final: Table[string, Entry]
-  for author, f in p.feeds:
-    for e in f:
-      if e.body{"t"}.getStr != rkCheckpoint and p.isFinal(author, e.seq, witnesses, quorum):
-        final[e.hashOf] = e
-  var deps: Table[string, seq[string]]
-  for h, e in final:
-    var d: seq[string]
-    if e.prev.len > 0 and final.hasKey(e.prev): d.add e.prev
-    for c in e.cites:
-      if final.hasKey(c): d.add c
-    deps[h] = d
-  var done: HashSet[string]
-  while done.len < final.len:
-    var ready: seq[Entry]
-    for h, e in final:
-      if h notin done and deps[h].allIt(it in done): ready.add e
-    if ready.len == 0: break                    # a cycle cannot be signed; never happens
-    ready.sort(proc(a, b: Entry): int =
-      result = cmp(a.at, b.at)
-      if result == 0: result = cmp(a.hashOf, b.hashOf))
-    let first = ready[0]
-    result.add first
-    done.incl first.hashOf
+# -- the ledger from final records ----------------------------------------------------------
+
+proc payerOf(record: JsonNode): string =
+  ## Whose coins a record spends, if any: such a record must come from that
+  ## key's own feed, so spending twice is a fork of that feed.
+  case record{"t"}.getStr
+  of rkPaper, rkPreprint:
+    let authors = record{"authors"}.getElems
+    if authors.len > 0: authors[0].getStr else: ""
+  of rkTransfer: record{"from"}.getStr
+  of rkFaucet: record{"to"}.getStr
+  else: ""
+
+proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]):
+    tuple[ledger: Ledger; refused: seq[(FinalItem, string)]] =
+  ## The ledger the final records describe: genesis (fixed for the network),
+  ## then every final record in order, each stamped with the time it became
+  ## final. A record the ledger refuses stays where it is and changes nothing.
+  discard result.ledger.applyRecord(genesis, first = true)
+  for it in items:
+    let payer = it.record.payerOf
+    let why =
+      if it.author.len == 0 and it.record{"t"}.getStr != rkReview:
+        "only an anonymous review travels outside a feed"
+      elif payer.len > 0 and payer != treasuryId and payer != it.author:
+        "spends coins of " & payer & " from another key's feed"
+      elif payer == treasuryId and it.author notin result.ledger.funders:
+        "spends the treasury from a feed that is not a funder's"
+      else: ""
+    if why.len > 0:
+      result.refused.add (it, why)
+      continue
+    var r = it.record.copy
+    r["at"] = %max(it.at, result.ledger.now)
+    try:
+      discard result.ledger.applyRecord(r, first = false)
+    except LedgerError, KeyError, ValueError:
+      result.refused.add (it, getCurrentExceptionMsg())
