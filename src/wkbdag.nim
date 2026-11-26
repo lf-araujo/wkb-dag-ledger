@@ -846,6 +846,17 @@ proc orcidOf*(l: Ledger; key: string): string =
   ## The ORCID iD a key is declared for, or "".
   if l.declarations.hasKey(key): l.declarations[key].orcid else: ""
 
+proc isSelfCitation*(l: Ledger; citing: Paper; key, orcid: string): bool =
+  ## Whether a cited author (`key` and/or `orcid`, either may be "") is also
+  ## an author of `citing`: the same key, or a key declared for the same
+  ## ORCID iD (a person may hold several keys).
+  if key.len > 0 and key in citing.authors: return true
+  let o = if orcid.len > 0: orcid else: l.orcidOf(key)
+  if o.len == 0: return false
+  for a in citing.authors:
+    if l.orcidOf(a) == o: return true
+  false
+
 proc keysOf*(l: Ledger; orcid: string): seq[string] =
   ## Every key declared for an ORCID iD (a person may hold several).
   for key, d in l.declarations:
@@ -1083,7 +1094,8 @@ proc commit*(l: var Ledger; reg: var Registration) =
     # each cited paper's share is split between its authors (authorShares:
     # half to first and last, half to the rest); an imported work's author
     # is paid through their ORCID iD (held until it declares a key), or into
-    # the common pool without one
+    # the common pool without one; a self-citation (an author of this paper
+    # cited) pays the treasury, not the author
     let perPaper = apportion(citedPortion, newSeq[int](edges.len).mapIt(1))
     for e, pid in edges:
       let share = perPaper[e]
@@ -1096,13 +1108,14 @@ proc commit*(l: var Ledger; reg: var Registration) =
       for i, a in cited.authors:
         let each = shares[i]
         if not cited.imported:
-          l.balances[a] = l.balances.getOrDefault(a, 0) + each
+          let dest = if l.isSelfCitation(p, a, ""): commonPoolId else: a
+          l.balances[dest] = l.balances.getOrDefault(dest, 0) + each
           continue
         let orcid = if i < cited.authorOrcids.len: cited.authorOrcids[i] else: ""
         var key = ""
         for k in l.keysOf(orcid):
           if not l.isRevoked(k): key = k
-        if orcid.len == 0:
+        if orcid.len == 0 or l.isSelfCitation(p, key, orcid):
           l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + each
         elif key.len > 0:
           l.balances[key] = l.balances.getOrDefault(key, 0) + each
@@ -1341,7 +1354,8 @@ proc stand*(l: var Ledger; key: string; term: int; signature: string) =
 proc citationCounts*(l: Ledger; fromT, toT: int64): Table[string, int] =
   ## Citations received in [fromT, toT): each paper accepted then cites
   ## reviewed papers; every author of a cited paper scores one, unless they
-  ## also wrote the citing paper (self-citations do not count).
+  ## also wrote the citing paper, under any key of theirs (self-citations
+  ## do not count).
   for pid, at in l.committedAt:
     if at < fromT or at >= toT: continue
     let citing = l.papers[pid]
@@ -1349,7 +1363,7 @@ proc citationCounts*(l: Ledger; fromT, toT: int64): Table[string, int] =
       let cited = l.papers[e]
       if cited.imported: continue
       for a in cited.authors:
-        if a notin citing.authors:
+        if not l.isSelfCitation(citing, a, ""):
           result[a] = result.getOrDefault(a) + 1
 
 proc councilFor*(l: Ledger; term: int): seq[string] =

@@ -1002,6 +1002,47 @@ block:
   s.postPreprint(two)
   check "signed off by both, posted", s.isPreprint(two.id)
 
+# -- self-citations pay the treasury, not the author ---------------------------------
+block:
+  let ann = newIdentity("0000-0002-1825-0097")
+  let ann2 = newIdentity("0000-0002-1825-0097")       # Ann's second key, same ORCID iD
+  let ben = newIdentity("0000-0002-1694-233X")
+  var l = newLedger(600, @["bob@tox", "carol@tox", "dave@tox", ann.keyId, ann2.keyId, ben.keyId])
+  for x in [ann, ann2, ben]: l.recordDeclaration(x.declare("2026-11-26"))
+  proc accept(l: var Ledger; p: Paper) =
+    l.submit(p)
+    for r in ["bob@tox", "carol@tox", "dave@tox"]:
+      l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
+    var reg = l.pending[0]
+    l.commit(reg)
+  let first = makePaper("Ann's first", @[ann.keyId], @[], references = @[Reference(text: "x")])
+  l.accept(first)
+  let cited = defaultFee * 70 div 100
+  # Ann cites herself: the same key
+  var before = (l.balances[ann.keyId], l.balances.getOrDefault(treasuryId))
+  l.accept(makePaper("Ann again", @[ann.keyId], @[Citation(paperId: first.id)]))
+  check "the same key: the share goes to the treasury",
+    l.balances[ann.keyId] == before[0] - defaultFee and
+    l.balances[treasuryId] == before[1] + cited
+  # Ann's other key, same ORCID iD: still herself
+  before = (l.balances[ann.keyId], l.balances.getOrDefault(treasuryId))
+  l.accept(makePaper("Ann, new key", @[ann2.keyId], @[Citation(paperId: first.id)]))
+  check "another key of the same ORCID iD: still the treasury",
+    l.balances[ann.keyId] == before[0] and l.balances[treasuryId] == before[1] + cited
+  # Ben cites Ann: Ann is paid
+  before = (l.balances[ann.keyId], l.balances.getOrDefault(treasuryId))
+  l.accept(makePaper("Ben", @[ben.keyId], @[Citation(paperId: first.id)]))
+  check "someone else's citation pays the author", l.balances[ann.keyId] == before[0] + cited
+  # an imported work of Ann's, by ORCID iD: her own citation of it pays nobody
+  l.importPaper("10.1/ann-old", "Ann's old paper", @["Ann"], @["0000-0002-1825-0097"])
+  let old = l.genesisDoi["10.1/ann-old"]
+  before = (l.balances[ann.keyId], l.balances.getOrDefault(treasuryId))
+  l.accept(makePaper("Ann cites her old work", @[ann.keyId],
+                     @[Citation(paperId: old), Citation(paperId: first.id)]))
+  check "her imported work, cited by her: the treasury",
+    l.balances[ann.keyId] == before[0] - defaultFee and
+    l.balances[treasuryId] == before[1] + cited and l.held.len == 0
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1
