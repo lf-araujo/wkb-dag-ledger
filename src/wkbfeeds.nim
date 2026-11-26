@@ -21,7 +21,7 @@
 ## This module knows nothing of Tox; peers here are values in memory, and
 ## `syncPair` stands in for what the Tox peer will send.
 
-import std/[algorithm, json, sets, tables]
+import std/[algorithm, json, sets, strutils, tables]
 import wkbdag, wkbidentity, wkbrecords
 
 const
@@ -320,6 +320,26 @@ proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
       let upto = if heights.len >= quorum: min(heights[quorum - 1], f.len) else: 0
       for e in f[0 ..< upto]:
         if not e.isCheckpoint and e.hashOf notin placed: batch[e.hashOf] = e
+    # an entry waits while anything it cites, or the entry before it in its
+    # feed, is not placed yet (it may be covered only at a later checkpoint)
+    proc ready(h: string): bool =
+      ## placed already, in this batch, or a checkpoint (never placed: not a record)
+      if h in placed or batch.hasKey(h): return true
+      if p.index.hasKey(h):
+        let (author, seq) = p.index[h]
+        return p.feeds[author][seq - 1].isCheckpoint
+      false
+    var changed = true
+    while changed:
+      changed = false
+      for h, e in batch:
+        var ok = e.seq == 1 or ready(p.feeds[e.author][e.seq - 2].hashOf)
+        for cited in e.cites:
+          if not ready(cited): ok = false
+        if not ok:
+          batch.del h
+          changed = true
+          break
     for e in topo(batch, byClock):
       result.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
                            at: clock, checkpoint: c.hashOf)
@@ -355,6 +375,15 @@ proc isFinalLoose*(p: Peer; hash: string; witnesses: seq[string]; quorum: int): 
 # their own feed; the ledger decides from those attestations, which do not
 # change. A record that needs them takes effect where a quorum of witnesses
 # have attested it (in the final order), or is refused if a quorum say no.
+
+proc referenceDois*(record: JsonNode): seq[string] =
+  ## The DOIs a paper record (or a revision's paper) cites: witnesses import
+  ## those not on the ledger yet from Crossref, writing the imports in their
+  ## own feeds.
+  let paper = if record{"t"}.getStr == rkRevision: record{"paper"} else: record
+  for r in paper{"references"}.getElems:
+    let doi = r{"doi"}.getStr.toLowerAscii
+    if doi.len > 0 and doi notin result: result.add doi
 
 proc needsAttestation*(record: JsonNode; requireSignatures: bool): bool =
   ## Faucet claims (the key on its ORCID record, a published work there) and
@@ -424,6 +453,8 @@ proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[strin
       let why =
         if it.author.len == 0 and it.record{"t"}.getStr != rkReview:
           "only an anonymous review travels outside a feed"
+        elif it.record{"t"}.getStr == rkImport and it.author notin witnesses:
+          "works are imported by the witnesses (an import names who is paid for citations)"
         elif payer.len > 0 and payer != treasuryId and payer != it.author:
           "spends coins of " & payer & " from another key's feed"
         elif payer == treasuryId and it.author notin result.ledger.funders:
