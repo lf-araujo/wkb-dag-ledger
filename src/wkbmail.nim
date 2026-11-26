@@ -101,7 +101,8 @@ type
 proc collectMessages*(archives: seq[string]; id: Identity):
     tuple[items: seq[Collected]; junk: seq[MailRef]; problems: seq[string]] =
   ## Every message waiting for us, verified, without repeats (the same
-  ## message left on several archives is one item with several refs).
+  ## message left on several archives is one item with several refs; a
+  ## newer version -- a merged update of a request -- is an item of its own).
   ## Delete an item's refs once it is safely stored; `junk` holds entries
   ## that did not open or verify.
   for url in archives:
@@ -116,8 +117,11 @@ proc collectMessages*(archives: seq[string]; id: Identity):
         let m = openEnvelope(readMail(url, id, msgId))
         var seen = false
         for it in result.items.mitems:
+          # the same message on several archives -- not a newer version of
+          # it (a merged update keeps the request's kind, id and sender)
           if it.message.kind == m.kind and it.message.id == m.id and
-             it.message.sender == m.sender:
+             it.message.sender == m.sender and it.message.update == m.update and
+             it.message.signoff == m.signoff:
             it.refs.add (url, msgId)
             seen = true
         if not seen: result.items.add Collected(message: m, refs: @[(url, msgId)])
