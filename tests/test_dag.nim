@@ -944,6 +944,64 @@ block:
   l.transfer("newbie@tox", "farm@tox", 5 * coinUnit)
   check "the rest is the author's own to transfer", l.balances["farm@tox"] == 5 * coinUnit
 
+# -- preprints: posted without review, outside the DAG -------------------------------
+block:
+  var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"])
+  l.faucet("newbie@tox")
+  let supply = l.supply
+  let pre = makePaper("A preprint", @["newbie@tox"], @[], content = contentHash("draft"))
+  l.postPreprint(pre)
+  check "a preprint needs no DAG citation and pays the treasury",
+    l.isPreprint(pre.id) and l.balances[treasuryId] == preprintFee and
+    l.balances["newbie@tox"] == faucetAmount - preprintFee and
+    l.feeCredit["newbie@tox"] == faucetAmount - preprintFee
+  check "it is not on the DAG", not l.isCommitted(pre.id) and l.papers.len == 0
+  var total = 0
+  for _, v in l.balances: total += v
+  check "no coin made or lost", total == supply
+  try:
+    l.postPreprint(pre)
+    check "the same preprint only once", false
+  except LedgerError:
+    check "the same preprint only once", true
+  check "without its text's hash, refused",
+    l.validatePreprint(makePaper("No text", @["bob@tox"], @[])).len > 0
+  check "a stranger cannot post", l.validatePreprint(makePaper("X", @["stranger@tox"], @[],
+    content = contentHash("x"))).len > 0
+  # a reviewed paper cannot cite it as an edge: it pays nobody
+  check "a submission cannot cite a preprint as an edge",
+    l.validate(makePaper("Cites it", @["bob@tox"], @[Citation(paperId: pre.id)])).len > 0
+  # the same paper can still go to review
+  let inaugural = makePaper("A preprint", @["newbie@tox"], @[],
+                            content = contentHash("draft"),
+                            references = @[Reference(text: "Nakamoto 2008")])
+  l.transfer("bob@tox", "newbie@tox", 10 * coinUnit)
+  l.submit(inaugural)
+  check "a preprinted paper can be submitted for review", l.pending.len == 1
+  # at most preprintsPerMonth in 30 days, per first author
+  l.transfer("carol@tox", "bob@tox", 15 * coinUnit)
+  for i in 1 .. preprintsPerMonth:
+    l.postPreprint(makePaper("Burst " & $i, @["bob@tox"], @[], content = contentHash($i)))
+  check "the monthly limit holds", l.validatePreprint(makePaper("One more", @["bob@tox"], @[],
+    content = contentHash("more"))).startsWith("at most")
+  l.now += monthSeconds + 1
+  check "and lifts after 30 days", l.validatePreprint(makePaper("One more", @["bob@tox"], @[],
+    content = contentHash("more"))) == ""
+  # signed ledgers: every author signs off first
+  let a = newIdentity("0000-0002-1825-0097")
+  let b = newIdentity("0000-0002-1694-233X")
+  var s = newLedger(60, @[a.keyId, b.keyId])
+  s.requireSignatures = true
+  s.recordDeclaration(a.declare("2026-11-26"))
+  s.recordDeclaration(b.declare("2026-11-26"))
+  let two = makePaper("Two authors", @[a.keyId, b.keyId], @[], content = contentHash("t"))
+  s.recordSignoff(a.signSignoff(two.id))
+  check "a co-author's missing sign-off blocks it",
+    s.validatePreprint(two).startsWith("missing sign-off")
+  s.recordSignoff(b.signSignoff(two.id))
+  s.postPreprint(two)
+  check "signed off by both, posted", s.isPreprint(two.id)
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

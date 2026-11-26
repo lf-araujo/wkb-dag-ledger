@@ -94,6 +94,24 @@ block:
   discard l.applyRecord(d, false)
   check "time advances", l.now == 6000
 
+# -- a preprint replays, with its page and the fee to the treasury -------------------
+block:
+  let a = newIdentity("0000-0002-1825-0097")
+  var g = newLedger(100, @[a.keyId])
+  g.requireSignatures = true
+  let pre = makePaper("Early", @[a.keyId], @[], content = contentHash("early"))
+  var log = @[genesisRecord(g), declarationRecord(a.declare("2026-11-26")),
+              signoffRecord(a.signSignoff(pre.id)), preprintRecord(pre, "abc123")]
+  log[^1]["at"] = %7000
+  var l = replay(log)
+  check "preprint replays", l.isPreprint(pre.id) and
+    l.preprints[pre.id].publication == "abc123" and l.preprints[pre.id].at == 7000 and
+    l.balances[treasuryId] == preprintFee
+  check "a preprint record cannot be replayed twice", l.refused(log[^1])
+  var unsigned = genesisRecord(g)
+  var u = replay(@[unsigned, declarationRecord(a.declare("2026-11-26"))])
+  check "unsigned-off preprint refused", u.refused(preprintRecord(pre))
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

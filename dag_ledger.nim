@@ -19,6 +19,8 @@
 ##                                        treasury's genesis coins, signatures a
 ##                                        spend needs; --council=25/9/10/500:
 ##                                        seats/quorum/years/papers to mature
+##   dag-preprint                      -- post the buffer as a preprint: signed
+##                                        off and timestamped, not reviewed
 ##   dag-withdraw <paperId>            -- take your paper out of review
 ##   dag-stand <term>                  -- stand for the treasury council
 ##   dag-transfer <from|me> <to> <amount> -- move coins (signed on a signed ledger)
@@ -434,6 +436,21 @@ proc submitBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
   except LedgerError as e:
     result.err = e.msg
 
+proc preprintBuffer(a: var App): tuple[paper: Paper; err: string; note: string] =
+  ## Post the current buffer as a preprint (no review); the error names any
+  ## missing sign-offs.
+  if not dagReady: return (Paper(), "no ledger (wkbenchless ctl dag-init first)", "")
+  var (p, err) = a.bufferPaper()
+  if err.len == 0: err = a.attachReviewCopy(p)
+  result.paper = p
+  result.err = err
+  if err.len > 0: return
+  try:
+    ledger.postPreprint(p)
+    result.note = publish(preprintRecord(p))
+  except LedgerError as e:
+    result.err = e.msg
+
 # -- co-author rounds ----------------------------------------------------------
 # Each request-review is a round: which file, which version, sent to whom.
 # Kept in <data dir>/wkb-dag/rounds.json so replies find their manuscript.
@@ -605,6 +622,14 @@ proc extend*(app: var App) =
       a.msg = "dag: submitted '" & p.title & "' (" & $p.citations.len &
               " citations) -- id=" & p.id[0 ..< 8] & note &
               " -- awaiting " & $minReviewers & " reviews"
+      p.id)
+
+  registerCtlVerb("dag-preprint", "post the current org buffer as a preprint (no review)",
+    proc(a: var App; args: seq[string]; body: string): string =
+      let (p, err, note) = a.preprintBuffer()
+      if err.len > 0: return "dag: " & err
+      a.msg = "dag: preprint '" & p.title & "' posted -- id=" & p.id[0 ..< 8] & note &
+              " -- not peer reviewed; dag-submit later for review"
       p.id)
 
   registerCtlVerb("dag-review", "review: <paperId> <accept|reject|sendback|abstain>",

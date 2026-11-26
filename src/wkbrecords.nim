@@ -31,9 +31,10 @@ const
   rkWithdraw* = "dag-withdraw"
   rkTransfer* = "dag-transfer"
   rkStand* = "dag-stand"
+  rkPreprint* = "dag-preprint"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand]
+                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -91,6 +92,14 @@ proc paperRecord*(p: Paper; extensions = 0): JsonNode =
      "references": p.references.mapIt(%*{"doi": it.doi, "text": it.text}),
      "artifacts": p.artifacts.mapIt(%*{"name": it.name, "address": it.address}),
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+
+proc preprintRecord*(p: Paper; publication = ""): JsonNode =
+  ## A paper posted without review (its authors' sign-offs go first);
+  ## `publication`: the archive address of its page, if stored.
+  result = paperRecord(p)
+  result["t"] = %rkPreprint
+  result.delete "extensions"
+  if publication.len > 0: result["publication"] = %publication
 
 proc reviewRecord*(r: Review): JsonNode =
   %*{"t": rkReview, "paperId": r.paperId, "reviewer": r.reviewerId,
@@ -273,6 +282,10 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     let p = paperOf(j)
     l.submit(p)
     "submitted " & p.id
+  of rkPreprint:
+    let p = paperOf(j)
+    l.postPreprint(p, j{"publication"}.getStr)
+    "preprint " & p.id
   of rkReview:
     let r = reviewOf(j)
     l.addReview(r.paperId, r)

@@ -56,7 +56,7 @@
 ##                                       "wkb-dag mailbox delete KEYID ID"
 
 import std/[asynchttpserver, asyncdispatch, httpclient, json, os, parseopt,
-            strutils, times, uri, tables]
+            sequtils, strutils, times, uri, tables]
 import wkbdag, wkbrecords, wkbfiles
 
 const
@@ -76,6 +76,7 @@ type
     lastPrune: Time
     follow: string              ## URL of an archive we mirror, or ""
     maxBlob: int                ## largest file a manifest may declare
+    orcidApi: string            ## ORCID's public API (--orcid-api: a stand-in)
 
 proc note(msg: string) =
   echo now().format("yyyy-MM-dd HH:mm:ss"), "  ", msg
@@ -189,13 +190,13 @@ proc crossrefRecord(doi: string): Future[JsonNode] {.async.} =
   finally:
     client.close()
 
-proc orcidListsKey(orcid, key: string): Future[bool] {.async.} =
+proc orcidListsKey(orcidApi, orcid, key: string): Future[bool] {.async.} =
   ## Whether the public ORCID record lists the key as "wkb-dag:<key>" (the
   ## owner's proof; an invented ORCID iD has no record).
   let client = newAsyncHttpClient(userAgent = "wkb-dag-archive/0.1",
                                   headers = newHttpHeaders({"Accept": "application/json"}))
   try:
-    let fut = client.getContent("https://pub.orcid.org/v3.0/" & orcid & "/keywords")
+    let fut = client.getContent(orcidApi & orcid & "/keywords")
     if not await fut.withTimeout(crossrefTimeoutMs): return false
     for k in parseJson(fut.read){"keyword"}.getElems:
       if k{"content"}.getStr.strip == "wkb-dag:" & key: return true
@@ -205,7 +206,7 @@ proc orcidListsKey(orcid, key: string): Future[bool] {.async.} =
   finally:
     client.close()
 
-proc orcidHasTrustedWork(orcid: string): Future[bool] {.async.} =
+proc orcidHasTrustedWork(orcidApi, orcid: string): Future[bool] {.async.} =
   ## Whether the ORCID record lists a work added by a trusted source (Crossref,
   ## a publisher, a repository: a member client), not typed in by its owner.
   ## Freshly made ORCID records have none, so farming the faucet with them
@@ -213,7 +214,7 @@ proc orcidHasTrustedWork(orcid: string): Future[bool] {.async.} =
   let client = newAsyncHttpClient(userAgent = "wkb-dag-archive/0.1",
                                   headers = newHttpHeaders({"Accept": "application/json"}))
   try:
-    let fut = client.getContent("https://pub.orcid.org/v3.0/" & orcid & "/works")
+    let fut = client.getContent(orcidApi & orcid & "/works")
     if not await fut.withTimeout(crossrefTimeoutMs): return false
     for g in parseJson(fut.read){"group"}.getElems:
       for w in g{"work-summary"}.getElems:
@@ -275,6 +276,7 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
     of "state":
       await req.jsonReply(Http200, %*{"height": a.log.len, "root": a.root,
         "papers": a.ledger.papers.len, "pending": a.ledger.pending.len,
+        "preprints": a.ledger.preprints.len,
         "reviewed": a.ledger.hasReviewedPaper})
     of "records":
       if req.reqMethod == HttpGet:
@@ -309,14 +311,23 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
           # ORCID record (so invented or borrowed ORCID iDs get nothing)
           let key = record{"to"}.getStr
           let orcid = a.ledger.orcidOf(key)
-          if orcid.len == 0 or not await orcidListsKey(orcid, key):
+          if orcid.len == 0 or not await orcidListsKey(a.orcidApi, orcid, key):
             await req.errorReply(Http422, "the faucet pays a key listed on its " &
               "ORCID record (keyword wkb-dag:" & key & ")")
             return
-          if not await orcidHasTrustedWork(orcid):
+          if not await orcidHasTrustedWork(a.orcidApi, orcid):
             await req.errorReply(Http422, "the faucet pays ORCID records with at least one " &
               "work added by Crossref, a publisher or a repository (not typed in by hand)")
             return
+        if record{"t"}.getStr == rkPreprint and a.ledger.requireSignatures:
+          # a preprint names its authors publicly: each one's key must be on
+          # their own ORCID record (no posting under someone else's name)
+          for key in record{"authors"}.getElems.mapIt(it.getStr):
+            let orcid = a.ledger.orcidOf(key)
+            if orcid.len == 0 or not await orcidListsKey(a.orcidApi, orcid, key):
+              await req.errorReply(Http422, "a preprint's authors each list their key " &
+                "on their ORCID record (keyword wkb-dag:" & key & ")")
+              return
         if record{"t"}.getStr == rkPaper:
           await a.importReferences(record)
         elif record{"t"}.getStr == rkRevision and not record{"paper"}.isNil:
@@ -487,7 +498,7 @@ proc followLoop(a: Archive) {.async.} =
 
 proc main() =
   let a = Archive(dir: getDataDir() / "wkb-archive", ttl: initDuration(days = 30),
-                  maxBlob: defaultMaxBlob)
+                  maxBlob: defaultMaxBlob, orcidApi: "https://pub.orcid.org/v3.0/")
   var port = defaultPort
   var address = "127.0.0.1"
   for kind, key, val in getopt():
@@ -496,6 +507,7 @@ proc main() =
     of "port": port = parseInt(val)
     of "bind": address = val
     of "follow": a.follow = val.strip(leading = false, chars = {'/'})
+    of "orcid-api": a.orcidApi = (if val.endsWith("/"): val else: val & "/")
     of "ttl-days": a.ttl = initDuration(days = parseInt(val))
     of "max-blob":
       let v = val.toUpperAscii.strip(chars = {'B'})
@@ -507,7 +519,7 @@ proc main() =
       a.maxBlob = parseInt(if mult > 1: v[0 ..< ^1] else: v) * mult
     of "help", "h":
       echo "wkbarchive [--dir=DIR] [--port=8470] [--bind=127.0.0.1] " &
-           "[--follow=URL] [--ttl-days=30] [--max-blob=2GB]"
+           "[--follow=URL] [--ttl-days=30] [--max-blob=2GB] [--orcid-api=URL]"
       quit 0
     else:
       quit "unknown option: " & key

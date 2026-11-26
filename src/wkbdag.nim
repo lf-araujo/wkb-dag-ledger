@@ -42,6 +42,9 @@ const
   defaultFee* = 10 * coinUnit  ## 10 coins to register a paper
   reviewerShare* = 30          ## % of the fee that goes to reviewers
   faucetAmount* = 5 * coinUnit ## 5 coins given to a new identity (once)
+  preprintFee* = 1 * coinUnit  ## posting a preprint: to the treasury
+  preprintsPerMonth* = 10      ## preprints a first author may post in 30 days
+  monthSeconds* = 2_592_000'i64          ## 30 days
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   defaultCouncilSeats* = 25
@@ -95,6 +98,15 @@ type
     imported*: bool           ## imported by DOI, not reviewed on the DAG
     authorOrcids*: seq[string]   ## imported: each author's ORCID iD or ""
     artifacts*: seq[Artifact]    ## data/code/lockfiles behind the results (in the id)
+
+  Preprint* = object
+    ## A paper posted without review: a public, timestamped record that this
+    ## text existed with these authors (each signed off). It is not on the
+    ## DAG: nothing cites it as an edge, it earns nothing, and it can still
+    ## be submitted for review (the same paper id, or a later version).
+    paper*: Paper
+    at*: int64                ## when it was posted (the record's time)
+    publication*: string      ## archive address of its page ("" if none)
 
   SignOff* = object
     ## A co-author's consent: "I am an author of this paper, as it stands".
@@ -207,6 +219,8 @@ type
                                          ## (archive address of the document)
     faucetOrcids*: seq[string]           ## ORCID iDs the faucet has paid (once each)
     withdrawn*: seq[PaperId]             ## papers their authors took out of review
+    preprints*: Table[PaperId, Preprint] ## posted without review (not the DAG)
+    preprintOrder*: seq[PaperId]         ## in the order posted
     feeCredit*: Table[string, int]       ## faucet coins left: pay own fees only,
                                          ## never transferable (no point farming)
     funders*: seq[string]                ## the DAG funder's keys: together control the
@@ -746,6 +760,59 @@ proc withdraw*(l: var Ledger; paperId: PaperId; signer, signature: string) =
     raise newException(LedgerError, "withdrawal signature does not verify")
   l.pending.delete i
   l.withdrawn.add paperId
+
+# -- preprints -------------------------------------------------------------------
+proc isPreprint*(l: Ledger; id: PaperId): bool =
+  ## True if this paper id was posted as a preprint.
+  l.preprints.hasKey(id)
+
+proc recentPreprints*(l: Ledger; firstAuthor: string): int =
+  ## Preprints `firstAuthor` posted (as first author) in the last 30 days.
+  for id in l.preprintOrder:
+    let pp = l.preprints[id]
+    if pp.paper.authors[0] == firstAuthor and pp.at > l.now - monthSeconds:
+      inc result
+
+proc validatePreprint*(l: Ledger; p: Paper): string =
+  ## Check a preprint. Returns "" if it can be posted, else why not. Unlike
+  ## a submission it needs no DAG citation, but every author must have
+  ## signed off (with `requireSignatures`), and the first author pays
+  ## `preprintFee` and posts at most `preprintsPerMonth` in 30 days.
+  if p.title.len == 0: return "empty title"
+  if p.authors.len == 0: return "no authors"
+  if p.content.len == 0: return "a preprint carries the hash of its text"
+  if l.preprints.hasKey(p.id): return "already posted as a preprint"
+  if l.papers.hasKey(p.id): return "already on the DAG, reviewed"
+  for c in p.citations:
+    if not l.papers.hasKey(c.paperId) and not l.preprints.hasKey(c.paperId):
+      return "cites unregistered paper: " & c.paperId
+  for a in p.authors:
+    if not l.balances.hasKey(a):
+      return "author has no identity on the ledger: " & a
+    if l.isRevoked(a): return "author key is revoked: " & a
+  if l.requireSignatures:
+    let missing = l.missingSignoffs(p)
+    if missing.len > 0: return "missing sign-off from " & missing.join(", ")
+  if l.recentPreprints(p.authors[0]) >= preprintsPerMonth:
+    return "at most " & $preprintsPerMonth & " preprints in 30 days"
+  if l.available(p.authors[0]) < preprintFee:
+    return "insufficient coins: a preprint costs " & formatCoins(preprintFee) & ", " &
+           formatCoins(max(0, l.available(p.authors[0]))) & " available"
+
+proc postPreprint*(l: var Ledger; p: Paper; publication = "") =
+  ## Post a paper as a preprint: the first author pays `preprintFee` to the
+  ## treasury (faucet coins first), and the paper is recorded with the
+  ## ledger's time. Raises LedgerError if it does not validate.
+  let err = l.validatePreprint(p)
+  if err.len > 0: raise newException(LedgerError, err)
+  let a = p.authors[0]
+  l.balances[a] = l.balances[a] - preprintFee
+  if l.feeCredit.hasKey(a):
+    let left = max(0, l.feeCredit[a] - preprintFee)
+    if left == 0: l.feeCredit.del a else: l.feeCredit[a] = left
+  l.balances[treasuryId] = l.balances.getOrDefault(treasuryId, 0) + preprintFee
+  l.preprints[p.id] = Preprint(paper: p, at: l.now, publication: publication)
+  l.preprintOrder.add p.id
 
 proc hasStake*(l: Ledger; identity: string): bool =
   ## Anti-gaming: a reviewer must be a founding member or an author of a
