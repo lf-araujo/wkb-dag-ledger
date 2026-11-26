@@ -7,7 +7,8 @@
 ##   nim c -r --hints:off --path:src tests/test_feeds_flow.nim
 
 import std/[json, strutils, tables]
-import wkbdag, wkbidentity, wkbrecords, wkbfeeds
+import std/sets
+import wkbdag, wkbidentity, wkbrecords, wkbfeeds, wkbstate
 
 var fails = 0
 template check(name: string; cond: bool) =
@@ -122,6 +123,42 @@ for r in direct: discard a.applyRecord(r, first = false)
 check "the feeds give the ledger the archive gives",
   a.balances == l.balances and a.isCommitted(p1.id) and a.isPreprint(p2.id) and
   a.papers.len == l.papers.len
+
+# -- state roots: witnesses report and confirm them ---------------------------------------------
+discard ps[2].writeCheckpoint(w1, witnesses, tick(), genesis, quorum)
+spread()
+discard ps[3].writeCheckpoint(w2, witnesses, tick(), genesis, quorum)
+spread()
+discard ps[4].writeCheckpoint(w3, witnesses, tick(), genesis, quorum)
+spread()
+let (n, root) = ps[0].agreedRoot(witnesses, quorum)
+check "two witnesses agree on a state root", n > 0 and root.len == 64
+let full = stateAt(genesis, ps[0].finalItems(witnesses, quorum), n, witnesses, quorum)
+check "it is the root of the state after those final records", full.stateRoot == root
+
+# -- a light peer: ben keeps his feed, the witnesses' and his slice ----------------------------
+var light = ps[1]
+let before = light.feeds.len
+check "a slice of 0 digits is everyone's", ana.keyId.inSlice(ben.keyId, 0)
+check "and a key is always in its own slice", ben.keyId.inSlice(ben.keyId, 4)
+light.trim(ben.keyId, initHashSet[string](), witnesses, digits = 64)   # a slice of one: himself
+check "trimming drops the feeds ben does not need", light.feeds.len < before and
+  light.feeds.hasKey(ben.keyId) and light.feeds.hasKey(w1.keyId) and not light.feeds.hasKey(ana.keyId)
+check "he still sees his own records become final",
+  light.isFinal(ben.keyId, benSign.seq, witnesses, quorum)
+let (got, proof) = answer(genesis, ps[2], n, "committed/" & p1.id, witnesses, quorum)
+check "a full peer answers: the inaugural paper is accepted, with a proof",
+  got and light.checkAnswer(proof, witnesses, quorum)
+let (got2, balance) = answer(genesis, ps[3], n, "balance/" & ana.keyId, witnesses, quorum)
+check "and gives ana's balance, checked the same way",
+  got2 and light.checkAnswer(balance, witnesses, quorum) and balance.value == $full.balances[ana.keyId]
+var lie = balance
+lie.value = $(full.balances[ana.keyId] + 1)
+check "a changed answer fails the proof", not light.checkAnswer(lie, witnesses, quorum)
+let (_, stale) = answer(genesis, ps[2], 1, "balance/" & ana.keyId, witnesses, quorum)
+check "an answer from another state fails too", not light.checkAnswer(stale, witnesses, quorum)
+let (absent, _) = answer(genesis, ps[2], n, "committed/nothing", witnesses, quorum)
+check "a key that is not in the state has no proof", not absent
 
 if fails > 0:
   echo $fails, " FAILURES"

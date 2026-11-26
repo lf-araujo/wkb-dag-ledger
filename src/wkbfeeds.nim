@@ -22,7 +22,7 @@
 ## `syncPair` stands in for what the Tox peer will send.
 
 import std/[algorithm, json, sets, strutils, tables]
-import wkbdag, wkbidentity, wkbrecords
+import wkbdag, wkbidentity, wkbrecords, wkbstate
 
 const
   rkCheckpoint* = "dag-checkpoint"
@@ -469,3 +469,92 @@ proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[strin
         discard result.ledger.applyRecord(r, first = false)
       except LedgerError, KeyError, ValueError:
         result.refused.add (it, getCurrentExceptionMsg())
+
+# -- state roots, trimming, and answers with proofs ---------------------------------------------
+# A Cartouche that keeps only part of the ledger checks what it asks against
+# a state root the witnesses agree on. Each witness puts in its checkpoint the
+# number of final records it has applied and the root of the state they give;
+# a root counts once a quorum of witnesses report the same one for the same
+# number. A full peer answers a question with a Merkle proof against that
+# state.
+
+proc stateAt*(genesis: JsonNode; items: seq[FinalItem]; n: int; witnesses: seq[string];
+              quorum: int): Ledger =
+  ## The ledger after the first `n` final records.
+  replayFinal(genesis, items[0 ..< min(n, items.len)], witnesses, quorum).ledger
+
+proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string]; at: int64;
+                      genesis: JsonNode; quorum: int): Entry =
+  ## A checkpoint that also carries the state root after every final record
+  ## this witness holds (it can rebuild the ledger: it keeps everything).
+  ## It also confirms the roots in the other witnesses' latest checkpoints
+  ## that it computes alike, so roots taken at different moments still
+  ## reach a quorum.
+  let items = p.finalItems(witnesses, quorum)
+  var body = p.checkpointBody
+  body["final"] = %items.len
+  body["root"] = %stateAt(genesis, items, items.len, witnesses, quorum).stateRoot
+  var cites: seq[string]
+  var confirms = newJArray()
+  for w in witnesses:
+    if w == witness.keyId: continue
+    let h = p.latestCheckpoint(w)
+    if h.len == 0: continue
+    cites.add h
+    let (author, seq) = p.index[h]
+    let other = p.feeds[author][seq - 1].body
+    if other.hasKey("root") and other{"final"}.getInt <= items.len:
+      let n = other{"final"}.getInt
+      if stateAt(genesis, items, n, witnesses, quorum).stateRoot == other{"root"}.getStr:
+        confirms.add %*{"final": n, "root": other{"root"}.getStr}
+  body["confirms"] = confirms
+  p.write(witness, body, at, cites)
+
+proc agreedRoot*(p: Peer; witnesses: seq[string]; quorum: int):
+    tuple[final: int; root: string] =
+  ## The latest state root a quorum of witnesses report alike, with the
+  ## number of final records it covers; (0, "") when there is none yet.
+  var seen: Table[(int, string), seq[string]]
+  for w in witnesses:
+    for e in p.feeds.getOrDefault(w):
+      if not e.isCheckpoint or not e.body.hasKey("root"): continue
+      var claims = @[(e.body{"final"}.getInt, e.body{"root"}.getStr)]
+      for c in e.body{"confirms"}.getElems:
+        claims.add (c{"final"}.getInt, c{"root"}.getStr)
+      for k in claims:
+        var ws = seen.getOrDefault(k)
+        if w notin ws: ws.add w
+        seen[k] = ws
+  for k, ws in seen:
+    if ws.len >= quorum and k[0] > result.final: result = (k[0], k[1])
+
+proc answer*(genesis: JsonNode; p: Peer; n: int; key: string; witnesses: seq[string];
+             quorum: int): tuple[found: bool; proof: Proof] =
+  ## A full peer's answer about leaf `key` in the state after `n` final
+  ## records (the agreed root's), with its proof.
+  stateAt(genesis, p.finalItems(witnesses, quorum), n, witnesses, quorum).stateLeaves.prove(key)
+
+proc checkAnswer*(p: Peer; proof: Proof; witnesses: seq[string]; quorum: int): bool =
+  ## A light peer checks an answer against the root its witnesses agree on.
+  let (n, root) = p.agreedRoot(witnesses, quorum)
+  n > 0 and proof.verify(root)
+
+proc inSlice*(author, me: string; digits: int): bool =
+  ## The feeds a peer keeps for everyone: those whose key hash starts like
+  ## its own, on `digits` hex digits (16^digits slices).
+  digits <= 0 or blake2b256(author)[0 ..< digits] == blake2b256(me)[0 ..< digits]
+
+proc trim*(p: var Peer; me: string; keep: HashSet[string]; witnesses: seq[string];
+           digits: int) =
+  ## Keep its own feed, the feeds in `keep` (co-authors, papers it signed off,
+  ## reviewed or cites), the witnesses' (checkpoints), and its slice; drop
+  ## the rest. Loose records stay (reviews of papers it may need).
+  var drop: seq[string]
+  for author, _ in p.feeds:
+    if author != me and author notin keep and author notin witnesses and
+       not author.inSlice(me, digits):
+      drop.add author
+  for author in drop:
+    for e in p.feeds[author]: p.index.del e.hashOf
+    p.feeds.del author
+    p.waiting.del author
