@@ -126,6 +126,11 @@ proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committ
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
   (j["reviews"].getElems, j{"committed"}.getBool, j{"history"}.getStr)
 
+proc publicationOf*(archive, paperId: string): string =
+  ## The archive address of a published paper's page (the text with its
+  ## review history), "" until its authors publish it.
+  callJson(archive & "/reviews?paper=" & encodeUrl(paperId)){"publication"}.getStr
+
 proc trustOf*(archive, key: string): tuple[trust, unit, floor: int64; eligible: bool] =
   ## A key's IDEBT trust on this archive, out of `unit`, and the floor.
   let j = callJson(archive & "/trust?key=" & encodeUrl(key))
