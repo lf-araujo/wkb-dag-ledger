@@ -40,6 +40,8 @@ type
     docxRef*: string       ## Word copy: its address on the archives, or ""
     docxKey*: string       ## ... and the key it is encrypted with
     org*: string           ## org text, may be empty
+    thread*: string        ## request: the same for every round of one paper
+                           ## (so the co-author sees one paper, not one per round)
 
   MailRef* = tuple[archive, msgId: string]
 
@@ -50,7 +52,7 @@ proc bodyJson(m: CoauthorMessage): JsonNode =
   %*{"kind": $m.kind, "orcid": m.orcid, "name": m.name, "id": m.id,
      "paperId": m.paperId, "title": m.title, "round": m.round, "update": m.update, "due": m.due,
      "signoff": m.signoff, "docxRef": m.docxRef, "docxKey": m.docxKey,
-     "org": m.org}
+     "org": m.org, "thread": m.thread}
 
 proc envelope*(id: Identity; m: CoauthorMessage): string =
   ## The signed message, as text (to be sealed to the recipient).
@@ -72,7 +74,7 @@ proc openEnvelope*(text: string): CoauthorMessage =
       id: b["id"].getStr, paperId: b["paperId"].getStr, title: b{"title"}.getStr,
       round: b{"round"}.getInt, update: b{"update"}.getInt, due: b{"due"}.getStr, signoff: b{"signoff"}.getBool,
       docxRef: b{"docxRef"}.getStr, docxKey: b{"docxKey"}.getStr,
-      org: b{"org"}.getStr)
+      org: b{"org"}.getStr, thread: b{"thread"}.getStr)
   except JsonParsingError, KeyError, ValueError:
     raise newException(IdentityError, "malformed message: " & getCurrentExceptionMsg())
   if result.id.len == 0 or not result.id.allCharsInSet(HexDigits + {'-', 'r'}):

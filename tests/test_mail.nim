@@ -23,10 +23,11 @@ block:
                           id: requestId("ABC123", 2), paperId: "ABC123",
                           title: "Draft", round: 2, due: "2026-12-01",
                           docxRef: "ab".repeat(32), docxKey: "cd".repeat(32),
-                          org: "#+TITLE: Draft\n")
+                          org: "#+TITLE: Draft\n", thread: "a1b2c3")
   let text = envelope(author, m)
   let back = openEnvelope(text)
   check "round trip", back.id == "ABC123-r2" and back.round == 2 and back.title == "Draft"
+  check "the paper's thread survives", back.thread == "a1b2c3"
   check "Word copy reference survives", back.docxRef == m.docxRef and back.docxKey == m.docxKey
   check "sender is the verified key", back.sender == author.keyId
   check "seals and opens", openEnvelope(mallory.open(seal(mallory.keyId, text))).id == m.id
