@@ -91,7 +91,9 @@ type
   Paper* = object
     id*: PaperId              ## hash of title + authors + citations + references
     title*: string
-    authors*: seq[string]     ## identities: key ids, or names for unsigned ledgers
+    authors*: seq[string]     ## identities: key ids, or names for unsigned ledgers;
+                              ## a co-author without a key: their ORCID iD (covered
+                              ## by a `Consent` instead of a sign-off; never first)
     citations*: seq[Citation]
     fee*: int                 ## coins burned to register
     content*: string          ## hash of the manuscript text ("" for imports)
@@ -110,6 +112,20 @@ type
     paper*: Paper
     at*: int64                ## when it was posted (the record's time)
     publication*: string      ## archive address of its page ("" if none)
+
+  Consent* = object
+    ## An author's word for a co-author who has not signed off themselves:
+    ## "I have their consent to this version" (`basis` "outside": given
+    ## outside the DAG, by e-mail, in person, ...) or "they did not reply by
+    ## the round's due date, which counts as consent" (`basis` "deadline",
+    ## with `due`). It counts only from an author of the paper who has
+    ## signed off on it themselves.
+    paperId*: PaperId
+    author*: string           ## the co-author it covers: key id or ORCID iD
+    attester*: string         ## key id of the author who gives it
+    basis*: string            ## "outside" | "deadline"
+    due*: string              ## basis "deadline": the round's due date (ISO)
+    signature*: string        ## hex, by attester over `consentText`
 
   SignOff* = object
     ## A co-author's consent: "I am an author of this paper, as it stands".
@@ -212,6 +228,7 @@ type
     requireSignatures*: bool             ## reviews and sign-offs must be signed
                                          ## by declared keys
     signoffs*: Table[PaperId, seq[SignOff]]  ## co-author consents, by paper
+    consents*: Table[PaperId, seq[Consent]]  ## ... given for them by an author
     revocations*: Table[string, Revocation]  ## revoked keys: they sign nothing new
     heldReviews*: Table[string, int]     ## "<paper>|<link tag>" -> an anonymous
                                          ## reviewer's pay, until they claim it
@@ -343,7 +360,10 @@ proc validate*(l: Ledger; p: Paper; replacing: PaperId = ""): string =
   # (the inaugural whitepaper) is the only one exempt
   if l.hasReviewedPaper and not l.edgesOf(p).anyIt(not l.papers[it].imported):
     return "cites no paper reviewed on the DAG (at least one is required)"
-  for a in p.authors:
+  for i, a in p.authors:
+    if a.validOrcid and not l.balances.hasKey(a):
+      if i == 0: return "the first author pays the fee: they need a key, not an ORCID iD alone"
+      continue                       # a co-author without a key (a consent covers them)
     if not l.balances.hasKey(a):
       return "author has no identity on the ledger: " & a
   if l.available(p.authors[0], replacing) < p.fee:
@@ -400,12 +420,57 @@ proc recordSignoff*(l: var Ledger; s: SignOff) =
   list.add s
   l.signoffs[s.paperId] = list
 
+proc consentText*(c: Consent): string =
+  ## The exact bytes a consent signs.
+  "wkb-dag consent\npaper " & c.paperId & "\nauthor " & c.author &
+    "\nattester " & c.attester & "\nbasis " & c.basis &
+    (if c.due.len > 0: "\ndue " & c.due else: "")
+
+proc signConsent*(id: Identity; paperId: PaperId; author, basis: string;
+                  due = ""): Consent =
+  ## `id` (an author) gives `author`'s consent to `paperId`, on `basis`.
+  result = Consent(paperId: paperId, author: author, attester: id.keyId,
+                   basis: basis, due: due)
+  result.signature = id.sign(result.consentText)
+
+proc recordConsent*(l: var Ledger; c: Consent) =
+  ## Record a consent given for a co-author. Like a sign-off it names a
+  ## paper id and comes before the paper; whether it counts is decided when
+  ## the paper is submitted (`missingSignoffs`). A repeat for the same
+  ## co-author is ignored.
+  if c.basis notin ["outside", "deadline"]:
+    raise newException(LedgerError, "consent basis must be outside or deadline")
+  if c.basis == "deadline" and c.due.len == 0:
+    raise newException(LedgerError, "a consent by deadline names the due date")
+  if c.author == c.attester:
+    raise newException(LedgerError, "an author signs off for themselves")
+  if not (c.author.isKeyId or c.author.validOrcid):
+    raise newException(LedgerError, "consent for neither a key nor an ORCID iD: " & c.author)
+  if not verify(c.attester, c.consentText, c.signature):
+    raise newException(LedgerError, "consent signature does not verify")
+  if l.isRevoked(c.attester):
+    raise newException(LedgerError, "consent by a revoked key: " & c.attester)
+  if l.requireSignatures and not l.declarations.hasKey(c.attester):
+    raise newException(LedgerError, "consent key is not declared: " & c.attester)
+  var list = l.consents.getOrDefault(c.paperId)
+  if list.anyIt(it.author == c.author): return
+  list.add c
+  l.consents[c.paperId] = list
+
 proc missingSignoffs*(l: Ledger; p: Paper): seq[string] =
-  ## Authors of `p` without a sign-off on its id. An author written as a
-  ## name (no declared key) can never sign, so is always missing.
+  ## Authors of `p` without a sign-off on its id, and without a consent
+  ## given for them by another author who signed off. An author written as
+  ## a name or an ORCID iD (no key) can never sign: they need a consent.
   let have = l.signoffs.getOrDefault(p.id)
+  let given = l.consents.getOrDefault(p.id)
   for a in p.authors:
-    if not have.anyIt(it.signer == a): result.add a
+    if have.anyIt(it.signer == a): continue
+    var covered = false
+    for c in given:
+      if c.author == a and c.attester != a and c.attester in p.authors and
+         have.anyIt(it.signer == c.attester):
+        covered = true
+    if not covered: result.add a
 
 # -- reviewer assignment by rule ----------------------------------------------
 # The candidate set is a pure function of public ledger data at a given
@@ -529,6 +594,11 @@ proc eligiblePool*(l: Ledger; height: int; trustAt = -1): seq[string] =
     pool.keepItIf(trust.getOrDefault(it) >= l.trustFloor)
   pool.sorted
 
+proc keysOf*(l: Ledger; orcid: string): seq[string] =
+  ## Every key declared for an ORCID iD (a person may hold several).
+  for key, d in l.declarations:
+    if d.orcid == orcid: result.add key
+
 proc conflictsOf*(l: Ledger; p: Paper; height: int): seq[string] =
   ## Who may not review `p`: its authors and their co-authors on the first
   ## `height` committed papers. (Sign-offs need no entry: only an author's
@@ -539,6 +609,13 @@ proc conflictsOf*(l: Ledger; p: Paper; height: int): seq[string] =
     if other.authors.anyIt(it in p.authors):
       for a in other.authors:
         if a notin result: result.add a
+  # an author listed by ORCID iD (no key on the paper): every key declared
+  # for that iD is in conflict too
+  let listed = result
+  for a in listed:
+    if a.validOrcid:
+      for k in l.keysOf(a):
+        if k notin result: result.add k
 
 proc fieldOf*(l: Ledger; p: Paper; height: int): seq[string] =
   ## The paper's field at `height`, by citation proximity: the authors of
@@ -820,7 +897,10 @@ proc validatePreprint*(l: Ledger; p: Paper): string =
   for c in p.citations:
     if not l.papers.hasKey(c.paperId) and not l.preprints.hasKey(c.paperId):
       return "cites unregistered paper: " & c.paperId
-  for a in p.authors:
+  for i, a in p.authors:
+    if a.validOrcid and not l.balances.hasKey(a):
+      if i == 0: return "the first author pays the fee: they need a key, not an ORCID iD alone"
+      continue                       # a co-author without a key (a consent covers them)
     if not l.balances.hasKey(a):
       return "author has no identity on the ledger: " & a
     if l.isRevoked(a): return "author key is revoked: " & a
@@ -890,11 +970,6 @@ proc isSelfCitation*(l: Ledger; citing: Paper; key, orcid: string): bool =
   for a in citing.authors:
     if l.orcidOf(a) == o: return true
   false
-
-proc keysOf*(l: Ledger; orcid: string): seq[string] =
-  ## Every key declared for an ORCID iD (a person may hold several).
-  for key, d in l.declarations:
-    if d.orcid == orcid: result.add key
 
 proc resolveAuthor*(l: Ledger; author: string): string =
   ## An author entry as written ("Alice Smith (0000-0002-1825-0097)", or a

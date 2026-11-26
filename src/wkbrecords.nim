@@ -20,6 +20,7 @@ const
   rkImport* = "dag-import"
   rkFaucet* = "dag-faucet"
   rkSignoff* = "dag-signoff"
+  rkConsent* = "dag-consent"
   rkPaper* = "dag-paper"
   rkReview* = "dag-review"
   rkExtend* = "dag-extend"
@@ -32,7 +33,7 @@ const
   rkTransfer* = "dag-transfer"
   rkStand* = "dag-stand"
   rkPreprint* = "dag-preprint"
-  recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff,
+  recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff, rkConsent,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
                   rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint]
 
@@ -86,6 +87,11 @@ proc faucetClaim*(id: Identity): JsonNode =
 proc signoffRecord*(s: SignOff): JsonNode =
   %*{"t": rkSignoff, "paperId": s.paperId, "signer": s.signer,
      "signature": s.signature}
+
+proc consentRecord*(c: Consent): JsonNode =
+  %*{"t": rkConsent, "paperId": c.paperId, "author": c.author,
+     "attester": c.attester, "basis": c.basis, "due": c.due,
+     "signature": c.signature}
 
 proc paperRecord*(p: Paper; extensions = 0): JsonNode =
   %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
@@ -280,6 +286,12 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     let s = signoffOf(j)
     l.recordSignoff(s)
     "sign-off on " & s.paperId
+  of rkConsent:
+    let c = Consent(paperId: j.str("paperId"), author: j.str("author"),
+                    attester: j.str("attester"), basis: j.str("basis"),
+                    due: j{"due"}.getStr, signature: j.str("signature"))
+    l.recordConsent(c)
+    "consent for " & c.author & " on " & c.paperId & " (" & c.basis & ")"
   of rkPaper:
     let p = paperOf(j)
     l.submit(p)

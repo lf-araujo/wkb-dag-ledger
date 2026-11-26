@@ -1,7 +1,7 @@
 ## Ledger records: encoding, replay, the genesis rule, and state roots.
 ##   nim c -r --hints:off --path:src tests/test_records.nim
 
-import std/[json, tables]
+import std/[json, strutils, tables]
 import wkbdag, wkbrecords
 
 var fails = 0
@@ -69,6 +69,59 @@ block:
   check "submit without sign-off refused",
     l.refused(paperRecord(makePaper("Unsigned", @[alice.keyId],
               @[Citation(paperId: paper.id)])))
+
+# -- consent: a co-author without a key, and one silent past the due date ------------
+block:
+  let alice = newIdentity("0000-0002-1825-0097")
+  let bob = newIdentity("0000-0002-1694-233X")
+  let carol = newIdentity("0000-0001-5109-3700")
+  let dave = newIdentity("0000-0002-9079-593X")
+  const fay = "0000-0001-6187-6610"                  # no key: not on Cartouche
+  let fayLater = newIdentity(fay)                    # ... until she gets one
+  var g = newLedger(400, @[alice.keyId, bob.keyId, carol.keyId, dave.keyId])
+  g.requireSignatures = true
+  var log: seq[JsonNode]
+  log.add genesisRecord(g)
+  for p in [alice, bob, carol, dave]:
+    log.add declarationRecord(p.declare("2026-11-25"))
+  log.add importRecord("10.12/genesis", "G12", @["elder"])
+  var l = replay(log)
+  let cites = @[Citation(paperId: l.genesisDoi["10.12/genesis"])]
+  let paper = makePaper("With Fay", @[alice.keyId, bob.keyId, fay], cites,
+                        content = contentHash("fay"))
+  log.add signoffRecord(alice.signSignoff(paper.id))
+  l = replay(log)
+  check "an ORCID-only co-author needs a consent",
+    l.missingSignoffs(paper) == @[bob.keyId, fay]
+  check "consent on an unknown basis refused",
+    l.refused(consentRecord(alice.signConsent(paper.id, fay, "assumed")))
+  check "consent by deadline names the date",
+    l.refused(consentRecord(alice.signConsent(paper.id, bob.keyId, "deadline")))
+  check "nobody gives their own consent",
+    l.refused(consentRecord(alice.signConsent(paper.id, alice.keyId, "outside")))
+  var forged = consentRecord(alice.signConsent(paper.id, fay, "outside"))
+  forged["author"] = %bob.keyId
+  check "a consent's signature covers who it is for", l.refused(forged)
+  log.add consentRecord(alice.signConsent(paper.id, fay, "outside"))
+  log.add consentRecord(alice.signConsent(paper.id, bob.keyId, "deadline", due = "2026-12-10"))
+  l = replay(log)
+  check "consents cover the ORCID-only and the silent co-author",
+    l.missingSignoffs(paper).len == 0
+  let outsider = makePaper("With Fay", @[carol.keyId, bob.keyId, fay], cites,
+                           content = contentHash("fay"))
+  check "a consent counts only from an author who signed off",
+    fay in l.missingSignoffs(outsider)
+  log.add paperRecord(paper)
+  l = replay(log)
+  check "the paper with an ORCID-only co-author is submitted", l.pending.len == 1
+  let first = makePaper("Fay first", @[fay, alice.keyId], cites)
+  check "an ORCID iD cannot be the first author (who pays)",
+    "first author" in l.validate(first)
+  # Fay later gets a key: it is in conflict with the paper, as she is
+  log.add declarationRecord(fayLater.declare("2026-11-26"))
+  l = replay(log)
+  check "keys of an ORCID-only author are in conflict",
+    fayLater.keyId in l.conflictsOf(paper, 0) and carol.keyId notin l.conflictsOf(paper, 0)
 
 # -- genesis with a funder replays to the same treasury ------------------------------
 block:

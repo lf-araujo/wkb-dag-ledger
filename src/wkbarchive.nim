@@ -325,6 +325,7 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
           # a preprint names its authors publicly: each one's key must be on
           # their own ORCID record (no posting under someone else's name)
           for key in record{"authors"}.getElems.mapIt(it.getStr):
+            if key.validOrcid: continue    # no key: an author's consent covers them
             let orcid = a.ledger.orcidOf(key)
             if orcid.len == 0 or not await orcidListsKey(a.orcidApi, orcid, key):
               await req.errorReply(Http422, "a preprint's authors each list their key " &
