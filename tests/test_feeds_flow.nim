@@ -126,6 +126,25 @@ for i, it in ps[0].finalItems(witnesses, quorum):
   if it.hash == p3Entry.hashOf: at3 = i
   if it.hash == lateImport.hashOf: atImport = i
 check "an import written after the paper is placed before it", atImport >= 0 and at3 > atImport
+
+# an import that cites the paper (the witness had seen it) cannot go first:
+# both are still placed, the import after
+let p4 = makePaper("Another paper", @[ana.keyId], @[Citation(paperId: p1.id)],
+                   content = contentHash("another text"),
+                   references = @[Reference(doi: "10.1/cited", text: "Cited, A work")])
+let anaSign4 = put(0, ana, signoffRecord(ana.signSignoff(p4.id)))
+let p4Entry = put(0, ana, paperRecord(p4), cites = @[anaSign4.hashOf])
+spread()
+let citingImport = put(2, w1, importRecord("10.1/cited", "A work", @["C. Cited"], @[""]),
+                       cites = @[p4Entry.hashOf])
+spread()
+round()
+var at4, atCiting = -1
+for i, it in ps[0].finalItems(witnesses, quorum):
+  if it.hash == p4Entry.hashOf: at4 = i
+  if it.hash == citingImport.hashOf: atCiting = i
+check "an import citing the paper is placed after it, and nothing stalls",
+  at4 >= 0 and atCiting > at4
 (l, refused) = replayFinal(genesis, ps[0].finalItems(witnesses, quorum), witnesses, quorum)
 
 var alike = true

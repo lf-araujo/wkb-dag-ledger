@@ -38,6 +38,7 @@ type
     cites*: seq[string]       ## hashes of entries and loose records it depends on
     body*: JsonNode           ## the record
     sig*: string              ## by `author` over `entryText`
+    hash*: string             ## its address, kept once computed (not sent: see `toJson`)
 
   ForkProof* = object
     ## Two signed entries of one feed with the same sequence number.
@@ -68,9 +69,11 @@ proc entryText*(e: Entry): string =
   for c in e.cites: result.add " " & c
   result.add "\nbody " & $e.body
 
+proc computeHash(e: Entry): string = blake2b256(e.entryText & "\nsig " & e.sig)
+
 proc hashOf*(e: Entry): string =
   ## An entry's address: the hash of what it signs and its signature.
-  blake2b256(e.entryText & "\nsig " & e.sig)
+  if e.hash.len > 0: e.hash else: e.computeHash
 
 proc looseHash*(record: JsonNode): string =
   ## A loose record's address.
@@ -78,11 +81,10 @@ proc looseHash*(record: JsonNode): string =
 
 proc head*(p: Peer; author: string): int =
   ## How many entries of `author`'s feed this peer holds.
-  p.feeds.getOrDefault(author).len
+  if p.feeds.hasKey(author): p.feeds[author].len else: 0
 
 proc lastHash(p: Peer; author: string): string =
-  let f = p.feeds.getOrDefault(author)
-  if f.len > 0: f[^1].hashOf else: ""
+  if p.head(author) > 0: p.feeds[author][^1].hashOf else: ""
 
 proc write*(p: var Peer; id: Identity; body: JsonNode; at: int64;
             cites: seq[string] = @[]): Entry =
@@ -91,6 +93,7 @@ proc write*(p: var Peer; id: Identity; body: JsonNode; at: int64;
   result = Entry(author: author, seq: p.head(author) + 1, prev: p.lastHash(author),
                  at: at, cites: cites, body: body)
   result.sig = id.sign(result.entryText)
+  result.hash = result.computeHash
   p.feeds.mgetOrPut(author, @[]).add result
   p.index[result.hashOf] = (author, result.seq)
 
@@ -121,10 +124,12 @@ proc addFork*(p: var Peer; f: ForkProof): bool =
 
 proc drain(p: var Peer; author: string)
 
-proc add*(p: var Peer; e: Entry; now = 0'i64): AddResult =
+proc add*(p: var Peer; e0: Entry; now = 0'i64): AddResult =
   ## Take an entry from any peer. `now` (if given) bounds the author's clock.
-  if e.author.len == 0 or e.seq < 1 or e.body.isNil: return arRefused
-  if not verify(e.author, e.entryText, e.sig): return arRefused
+  if e0.author.len == 0 or e0.seq < 1 or e0.body.isNil: return arRefused
+  if not verify(e0.author, e0.entryText, e0.sig): return arRefused
+  var e = e0
+  e.hash = e0.computeHash
   if p.forks.hasKey(e.author) and e.seq >= p.forks[e.author].a.seq: return arFrozen
   if now > 0 and e.at > now + maxAhead: return arRefused
   let have = p.head(e.author)
@@ -167,12 +172,13 @@ proc addLoose*(p: var Peer; record: JsonNode): string =
 # -- sync -----------------------------------------------------------------------------
 
 proc heads*(p: Peer): Table[string, int] =
-  for author, f in p.feeds: result[author] = f.len
+  for author in p.feeds.keys: result[author] = p.feeds[author].len
 
 proc entriesAfter*(p: Peer; theirs: Table[string, int]): seq[Entry] =
   ## What a peer with these heads lacks, feed by feed, in order.
-  for author, f in p.feeds:
-    for e in f[min(theirs.getOrDefault(author), f.len) .. ^1]: result.add e
+  for author in p.feeds.keys:
+    let n = p.feeds[author].len
+    for i in min(theirs.getOrDefault(author), n) ..< n: result.add p.feeds[author][i]
 
 proc syncPair*(a, b: var Peer) =
   ## One exchange between two peers: fork proofs, feeds, loose records.
@@ -219,9 +225,8 @@ proc checkpointBody*(p: Peer): JsonNode =
   %*{"t": rkCheckpoint, "heads": hs, "loose": ls}
 
 proc latestCheckpoint(p: Peer; witness: string): string =
-  let f = p.feeds.getOrDefault(witness)
-  for i in countdown(f.len - 1, 0):
-    if f[i].isCheckpoint: return f[i].hashOf
+  for i in countdown(p.head(witness) - 1, 0):
+    if p.feeds[witness][i].isCheckpoint: return p.feeds[witness][i].hashOf
 
 proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string];
                       at: int64): Entry =
@@ -234,23 +239,32 @@ proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string];
       if h.len > 0: cites.add h
   p.write(witness, p.checkpointBody, at, cites)
 
-proc topo(items: Table[string, Entry]; tie: proc(a, b: Entry): int;
+proc topo(items: Table[string, Entry]; tie: proc(a, b: Entry): int {.nimcall, gcsafe.};
           after: Table[string, seq[string]] = initTable[string, seq[string]]()): seq[Entry] =
-  ## Dependencies first (previous entry of the feed, cited entries, and any
-  ## `after` names for it), ties by `tie`.
+  ## Dependencies first (previous entry of the feed, cited entries), ties by
+  ## `tie`. `after` adds wishes: an entry goes after those too, unless that
+  ## would leave nothing to place (they cite it), when the wish gives way.
   var done: HashSet[string]
   while done.len < items.len:
-    var ready: seq[Entry]
+    var ready, wished: seq[Entry]
     for h, e in items:
       if h in done: continue
       var ok = e.prev.len == 0 or not items.hasKey(e.prev) or e.prev in done
-      for c in e.cites & after.getOrDefault(h):
+      for c in e.cites:
         if items.hasKey(c) and c notin done: ok = false
-      if ok: ready.add e
+      if not ok: continue
+      ready.add e
+      var waits = false
+      for c in after.getOrDefault(h):
+        if items.hasKey(c) and c notin done: waits = true
+      if not waits: wished.add e
     if ready.len == 0: break
-    ready.sort(tie)
-    result.add ready[0]
-    done.incl ready[0].hashOf
+    let pick = if wished.len > 0: wished else: ready
+    var best = pick[0]
+    for e in pick:
+      if tie(e, best) < 0: best = e
+    result.add best
+    done.incl best.hashOf
 
 proc byHash(a, b: Entry): int = cmp(a.hashOf, b.hashOf)
 proc byClock(a, b: Entry): int =
@@ -261,7 +275,8 @@ proc checkpoints*(p: Peer; witnesses: seq[string]): seq[Entry] =
   ## Every witness checkpoint held, in the order every peer computes alike.
   var cps: Table[string, Entry]
   for w in witnesses:
-    for e in p.feeds.getOrDefault(w):
+    if not p.feeds.hasKey(w): continue
+    for e in p.feeds[w]:
       if e.isCheckpoint: cps[e.hashOf] = e
   topo(cps, byHash)
 
@@ -276,10 +291,9 @@ proc history(p: Peer; cps: Table[string, Entry]; c: string): HashSet[string] =
     let e = cps[h]
     for c2 in e.cites: todo.add c2
     let (author, seq) = (e.author, e.seq)
-    let f = p.feeds.getOrDefault(author)
-    for i in countdown(seq - 2, 0):
-      if f[i].isCheckpoint:
-        todo.add f[i].hashOf
+    for i in countdown(min(seq, p.head(author)) - 2, 0):
+      if p.feeds[author][i].isCheckpoint:
+        todo.add p.feeds[author][i].hashOf
         break
 
 proc referenceDois*(record: JsonNode): seq[string] =
@@ -324,13 +338,14 @@ proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
     clock = max(clock, c.at)
     # feed entries a quorum covers here, not placed before
     var batch: Table[string, Entry]
-    for author, f in p.feeds:
+    for author in p.feeds.keys:
       var heights: seq[int]
       for _, t in tops: heights.add t.getOrDefault(author)
       heights.sort(Descending)
-      let upto = if heights.len >= quorum: min(heights[quorum - 1], f.len) else: 0
-      for e in f[0 ..< upto]:
-        if not e.isCheckpoint and e.hashOf notin placed: batch[e.hashOf] = e
+      let upto = if heights.len >= quorum: min(heights[quorum - 1], p.feeds[author].len) else: 0
+      for i in 0 ..< upto:
+        let h = p.feeds[author][i].hashOf
+        if not p.feeds[author][i].isCheckpoint and h notin placed: batch[h] = p.feeds[author][i]
     # an entry waits while anything it cites, or the entry before it in its
     # feed, is not placed yet (it may be covered only at a later checkpoint)
     proc ready(h: string): bool =
@@ -380,9 +395,8 @@ proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
       placed.incl h
 
 proc isFinal*(p: Peer; author: string; seq: int; witnesses: seq[string]; quorum: int): bool =
-  let f = p.feeds.getOrDefault(author)
-  if seq < 1 or seq > f.len: return false
-  let h = f[seq - 1].hashOf
+  if seq < 1 or seq > p.head(author): return false
+  let h = p.feeds[author][seq - 1].hashOf
   for it in p.finalItems(witnesses, quorum):
     if it.hash == h: return true
 
@@ -424,13 +438,14 @@ proc payerOf(record: JsonNode): string =
   of rkFaucet: record{"to"}.getStr
   else: ""
 
-proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[string];
-                  quorum: int): tuple[ledger: Ledger; refused: seq[(FinalItem, string)]] =
-  ## The ledger the final records describe: genesis (fixed for the network),
-  ## then every final record in order, each stamped with the time it became
-  ## final. A record the ledger refuses stays where it is and changes nothing.
-  ## A record that needs attestations waits for a quorum of them (see above).
+proc replayFinalLog*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[string];
+                     quorum: int): tuple[ledger: Ledger; refused: seq[(FinalItem, string)];
+                                         applied: seq[JsonNode]] =
+  ## `replayFinal`, and the records as the ledger applied them (genesis first,
+  ## each stamped): replaying those in order with `applyRecord` gives the
+  ## same ledger, as an archive's log does.
   discard result.ledger.applyRecord(genesis, first = true)
+  result.applied.add genesis
   var yes, no: Table[string, seq[string]]       # entry -> witnesses that said so
   var held: Table[string, FinalItem]            # waiting for attestations
   var queue: seq[FinalItem]
@@ -480,8 +495,18 @@ proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[strin
       r["at"] = %max(it.at, result.ledger.now)
       try:
         discard result.ledger.applyRecord(r, first = false)
+        result.applied.add r
       except LedgerError, KeyError, ValueError:
         result.refused.add (it, getCurrentExceptionMsg())
+
+proc replayFinal*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[string];
+                  quorum: int): tuple[ledger: Ledger; refused: seq[(FinalItem, string)]] =
+  ## The ledger the final records describe: genesis (fixed for the network),
+  ## then every final record in order, each stamped with the time it became
+  ## final. A record the ledger refuses stays where it is and changes nothing.
+  ## A record that needs attestations waits for a quorum of them.
+  let (l, refused, _) = replayFinalLog(genesis, items, witnesses, quorum)
+  (l, refused)
 
 # -- state roots, trimming, and answers with proofs ---------------------------------------------
 # A Cartouche that keeps only part of the ledger checks what it asks against
@@ -529,7 +554,8 @@ proc agreedRoot*(p: Peer; witnesses: seq[string]; quorum: int):
   ## number of final records it covers; (0, "") when there is none yet.
   var seen: Table[(int, string), seq[string]]
   for w in witnesses:
-    for e in p.feeds.getOrDefault(w):
+    if not p.feeds.hasKey(w): continue
+    for e in p.feeds[w]:
       if not e.isCheckpoint or not e.body.hasKey("root"): continue
       var claims = @[(e.body{"final"}.getInt, e.body{"root"}.getStr)]
       for c in e.body{"confirms"}.getElems:
