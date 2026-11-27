@@ -29,6 +29,13 @@ proc defaultArchivesPath*(): string =
   getDataDir() / "wkb-dag" / "archives.txt"
 
 proc loadArchives*(path = defaultArchivesPath()): seq[string] =
+  ## The archives listed in `path`. A program that runs its own node sets
+  ## WKB_ARCHIVES (URLs, comma-separated) to use it instead of the list.
+  let env = getEnv("WKB_ARCHIVES")
+  if env.len > 0 and path == defaultArchivesPath():
+    for url in env.split(','):
+      if url.strip.len > 0: result.add url.strip.strip(leading = false, chars = {'/'})
+    return
   if fileExists(path):
     for line in lines(path):
       let url = line.strip.strip(leading = false, chars = {'/'})
