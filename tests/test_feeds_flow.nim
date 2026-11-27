@@ -110,6 +110,24 @@ check "the inaugural paper is accepted after three reviews", l.isCommitted(p1.id
 check "the attested preprint is posted", l.isPreprint(p2.id)
 check "nothing else was refused", refused.len == 1
 
+# a witness imports a reference only after it sees the paper: the import
+# still comes first in the final order
+let p3 = makePaper("A later paper", @[ana.keyId], @[Citation(paperId: p1.id)],
+                   content = contentHash("later text"),
+                   references = @[Reference(doi: "10.1/later", text: "Late, A work")])
+let anaSign3 = put(0, ana, signoffRecord(ana.signSignoff(p3.id)))
+let p3Entry = put(0, ana, paperRecord(p3), cites = @[anaSign3.hashOf])
+spread()
+let lateImport = put(2, w1, importRecord("10.1/later", "A work", @["L. Late"], @[""]))
+spread()
+round()
+var at3, atImport = -1
+for i, it in ps[0].finalItems(witnesses, quorum):
+  if it.hash == p3Entry.hashOf: at3 = i
+  if it.hash == lateImport.hashOf: atImport = i
+check "an import written after the paper is placed before it", atImport >= 0 and at3 > atImport
+(l, refused) = replayFinal(genesis, ps[0].finalItems(witnesses, quorum), witnesses, quorum)
+
 var alike = true
 for p in ps:
   let (l2, _) = replayFinal(genesis, p.finalItems(witnesses, quorum), witnesses, quorum)

@@ -234,15 +234,17 @@ proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string];
       if h.len > 0: cites.add h
   p.write(witness, p.checkpointBody, at, cites)
 
-proc topo(items: Table[string, Entry]; tie: proc(a, b: Entry): int): seq[Entry] =
-  ## Dependencies first (previous entry of the feed, cited entries), ties by `tie`.
+proc topo(items: Table[string, Entry]; tie: proc(a, b: Entry): int;
+          after: Table[string, seq[string]] = initTable[string, seq[string]]()): seq[Entry] =
+  ## Dependencies first (previous entry of the feed, cited entries, and any
+  ## `after` names for it), ties by `tie`.
   var done: HashSet[string]
   while done.len < items.len:
     var ready: seq[Entry]
     for h, e in items:
       if h in done: continue
       var ok = e.prev.len == 0 or not items.hasKey(e.prev) or e.prev in done
-      for c in e.cites:
+      for c in e.cites & after.getOrDefault(h):
         if items.hasKey(c) and c notin done: ok = false
       if ok: ready.add e
     if ready.len == 0: break
@@ -279,6 +281,15 @@ proc history(p: Peer; cps: Table[string, Entry]; c: string): HashSet[string] =
       if f[i].isCheckpoint:
         todo.add f[i].hashOf
         break
+
+proc referenceDois*(record: JsonNode): seq[string] =
+  ## The DOIs a paper record (or a revision's paper) cites: witnesses import
+  ## those not on the ledger yet from Crossref, writing the imports in their
+  ## own feeds.
+  let paper = if record{"t"}.getStr == rkRevision: record{"paper"} else: record
+  for r in paper{"references"}.getElems:
+    let doi = r{"doi"}.getStr.toLowerAscii
+    if doi.len > 0 and doi notin result: result.add doi
 
 proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
   ## Every final record (feed entries and loose records, checkpoints left
@@ -340,7 +351,18 @@ proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
           batch.del h
           changed = true
           break
-    for e in topo(batch, byClock):
+    # a paper comes after the witnesses' imports of the works it references
+    # that became final with it (so its citations of them count)
+    var imports: Table[string, seq[string]]
+    for h, e in batch:
+      if e.body{"t"}.getStr == rkImport and e.author in witnesses:
+        imports.mgetOrPut(e.body{"doi"}.getStr.toLowerAscii, @[]).add h
+    var after: Table[string, seq[string]]
+    if imports.len > 0:
+      for h, e in batch:
+        for doi in e.body.referenceDois:
+          for i in imports.getOrDefault(doi): after.mgetOrPut(h, @[]).add i
+    for e in topo(batch, byClock, after):
       result.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
                            at: clock, checkpoint: c.hashOf)
       placed.incl e.hashOf
@@ -375,15 +397,6 @@ proc isFinalLoose*(p: Peer; hash: string; witnesses: seq[string]; quorum: int): 
 # their own feed; the ledger decides from those attestations, which do not
 # change. A record that needs them takes effect where a quorum of witnesses
 # have attested it (in the final order), or is refused if a quorum say no.
-
-proc referenceDois*(record: JsonNode): seq[string] =
-  ## The DOIs a paper record (or a revision's paper) cites: witnesses import
-  ## those not on the ledger yet from Crossref, writing the imports in their
-  ## own feeds.
-  let paper = if record{"t"}.getStr == rkRevision: record{"paper"} else: record
-  for r in paper{"references"}.getElems:
-    let doi = r{"doi"}.getStr.toLowerAscii
-    if doi.len > 0 and doi notin result: result.add doi
 
 proc needsAttestation*(record: JsonNode; requireSignatures: bool): bool =
   ## Faucet claims (the key on its ORCID record, a published work there) and
