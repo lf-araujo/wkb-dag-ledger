@@ -3,7 +3,7 @@
 
 Design notes for the citation DAG: the manuscript-to-publication workflow
 and the trust design. The package overview is in =README.org=;
-the paper outline is in =docs/dag-paper-outline.org=.
+the paper outline is kept with Cartouche.
 
 * Workflow: from manuscript to publication
 The collaborative tools (wkb-collab, wkb-org-tracked) and the DAG should
@@ -811,7 +811,7 @@ economy). Later work, after the trust redesign: a =dag-export-nanopub=
 verb on committed papers.
 
 ** Related work to add to the paper
-Cite nanopublications in §7 of =docs/dag-paper-outline.org= as a
+Cite nanopublications in §7 of the paper outline (kept with Cartouche) as a
 contrast: signed, content-addressed, immutable, replicated without
 consensus, but at the level of individual claims and with no review
 step. Cite IDEBT as the source of the trust bound used in §1.

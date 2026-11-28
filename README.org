@@ -16,7 +16,7 @@ peers. Verbs: =dag-identity=, =dag-init=, =dag-import=, =dag-signoff=,
 =dag-pull=, =request-review=, =dag-mail=, =review-reply=, =dag-attach=,
 =dag-fetch=.
 
-The paper describing it, and the task list, is in =docs/dag-paper-outline.org=.
+The paper describing it, and its task list, are kept with Cartouche.
 The design (manuscript-to-publication workflow, Sybil-resistant reviewing,
 retraction edges, reproducibility) and its task lists are in =docs/design.org=.
 
