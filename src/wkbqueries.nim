@@ -45,15 +45,30 @@ proc reviewsJson*(l: Ledger; pid: string; reviews: seq[JsonNode]): JsonNode =
       revealed[slot[bar + 1 .. ^1]] = %*{"key": key, "orcid": l.orcidOf(key)}
   var due = 0'i64
   var extensions = 0
+  var needed = minReviewers
+  var contested = false
+  var seats = 0
   for reg in l.pending:
     if reg.paper.id == pid:
       due = reg.reviewDue(l)
       extensions = reg.extensions
+      needed = l.acceptancesNeeded(reg)
+      contested = reg.contested
+      seats = reg.candidates.len
+  # declined (or withdrawn after reviews), and when it may come back
+  var closed = newJNull()
+  if l.closed.hasKey(pid):
+    let c = l.closed[pid]
+    closed = %*{"declined": c.declined, "why": c.why, "at": c.at, "final": c.final,
+                "resubmitted": c.resubmitted,
+                "comesBackAt": (if c.declined and not c.final and not c.resubmitted:
+                                  c.at + resubmitWaitDays * daySeconds else: 0'i64)}
   var unclaimed = 0
   for slot in l.heldReviews.keys:
     if slot.startsWith(pid & "|"): inc unclaimed
   %*{"paper": pid, "committed": l.isCommitted(pid), "unclaimed": unclaimed,
      "due": due, "extensions": extensions, "reviews": reviews,
+     "needed": needed, "contested": contested, "seats": seats, "closed": closed,
      "history": l.histories.getOrDefault(pid),
      "publication": l.publications.getOrDefault(pid), "revealed": revealed}
 

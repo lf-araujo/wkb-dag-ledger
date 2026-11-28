@@ -126,15 +126,34 @@ proc lookupCitation*(archive: string; doi = ""; dagid = ""):
      j{"title"}.getStr)
   except ArchiveError: ("", false, "", "")
 
-proc reviewsOf*(archive, paperId: string): tuple[reviews: seq[JsonNode]; committed: bool;
-                                               history: string; due: int64] =
-  ## The review records of a paper on this archive, whether it is
-  ## committed, its published review history ("" until there is one), and
-  ## when its review window closes (Unix seconds; 0 when not under review
-  ## or not drawn yet).
+type
+  ReviewsAnswer* = object
+    reviews*: seq[JsonNode]
+    committed*: bool
+    history*: string          ## the published review history ("" until there is one)
+    due*: int64               ## when the review window closes (Unix seconds; 0 when
+                              ## not under review or not drawn yet)
+    needed*: int              ## acceptances it needs (5 after a rejection)
+    contested*: bool          ## a reviewer rejected it
+    seats*: int               ## reviewers drawn
+    declined*: bool
+    why*: string              ## why it was declined
+    final*: bool              ## declined for good (a resubmission declined)
+    comesBackAt*: int64       ## when it may come back once (0: it may not)
+
+proc reviewsOf*(archive, paperId: string): ReviewsAnswer =
+  ## The review records of a paper on this archive and where its review
+  ## stands: committed, its window, the acceptances it needs, declined.
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
-  (j["reviews"].getElems, j{"committed"}.getBool, j{"history"}.getStr,
-   j{"due"}.getBiggestInt(0).int64)
+  result = ReviewsAnswer(reviews: j["reviews"].getElems, committed: j{"committed"}.getBool,
+    history: j{"history"}.getStr, due: j{"due"}.getBiggestInt(0).int64,
+    needed: j{"needed"}.getInt(3), contested: j{"contested"}.getBool, seats: j{"seats"}.getInt)
+  let c = j{"closed"}
+  if not c.isNil and c.kind == JObject and c{"declined"}.getBool:
+    result.declined = true
+    result.why = c{"why"}.getStr
+    result.final = c{"final"}.getBool
+    result.comesBackAt = c{"comesBackAt"}.getBiggestInt(0).int64
 
 proc publicationOf*(archive, paperId: string): string =
   ## The archive address of a published paper's page (the text with its
