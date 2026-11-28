@@ -2,7 +2,8 @@
 ##
 ## Loaded at run time (`dynlib`), so building needs no headers: Linux and the
 ## BSDs use the system libsodium, macOS and Windows ship the library next to
-## the program. Only what is used is bound: Ed25519 signatures, sealed boxes,
+## the program. With -d:sodiumStatic it is linked in instead (the program
+## links libsodium.a itself). Only what is used is bound: Ed25519 signatures, sealed boxes,
 ## BLAKE2b, the ristretto255 group for the ring signatures (`wkbring`), and
 ## XChaCha20-Poly1305 for encrypted files (`wkbfiles`).
 
@@ -31,7 +32,12 @@ const
   pwhashMemInteractive* = 67108864       ## 64 MiB
   pwhashAlgArgon2id13* = 2'i32
 
-{.push dynlib: sodiumLib, cdecl.}
+when defined(sodiumStatic):
+  # linked in (a program that carries its own libsodium.a, as wkbnode does
+  # for c-toxcore): nothing to find on the machine at run time
+  {.push cdecl.}
+else:
+  {.push dynlib: sodiumLib, cdecl.}
 proc sodium_init*(): cint {.importc.}
 proc crypto_sign_keypair*(pk, sk: ptr byte): cint {.importc.}
 proc crypto_sign_detached*(sig: ptr byte; siglen: ptr culonglong;
