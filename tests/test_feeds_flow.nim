@@ -64,7 +64,7 @@ spread()
 
 # the inaugural paper: ana and ben, with carla listed by ORCID iD
 let p1 = makePaper("The inaugural paper", @[ana.keyId, ben.keyId, carla], @[],
-                   content = contentHash("inaugural text"),
+                   content = contentHash("inaugural text"), print = textPrint("inaugural text"),
                    references = @[Reference(doi: "10.1/old", text: "Elder, An older work")])
 let anaSign = put(0, ana, signoffRecord(ana.signSignoff(p1.id)))
 let carlaConsent = put(0, ana, consentRecord(ana.signConsent(p1.id, carla, "outside")))
@@ -84,7 +84,7 @@ round()
 
 # a preprint by ben: it waits for the witnesses' ORCID checks
 let p2 = makePaper("An early result", @[ben.keyId], @[Citation(paperId: p1.id)],
-                   content = contentHash("early text"))
+                   content = contentHash("early text"), print = textPrint("early text"))
 let benSign2 = put(1, ben, signoffRecord(ben.signSignoff(p2.id)))
 let p2Entry = put(1, ben, preprintRecord(p2), cites = @[benSign2.hashOf, p1Entry.hashOf])
 spread()
@@ -113,7 +113,7 @@ check "nothing else was refused", refused.len == 1
 # a witness imports a reference only after it sees the paper: the import
 # still comes first in the final order
 let p3 = makePaper("A later paper", @[ana.keyId], @[Citation(paperId: p1.id)],
-                   content = contentHash("later text"),
+                   content = contentHash("later text"), print = textPrint("later text"),
                    references = @[Reference(doi: "10.1/later", text: "Late, A work")])
 let anaSign3 = put(0, ana, signoffRecord(ana.signSignoff(p3.id)))
 let p3Entry = put(0, ana, paperRecord(p3), cites = @[anaSign3.hashOf])
@@ -130,7 +130,7 @@ check "an import written after the paper is placed before it", atImport >= 0 and
 # an import that cites the paper (the witness had seen it) cannot go first:
 # both are still placed, the import after
 let p4 = makePaper("Another paper", @[ana.keyId], @[Citation(paperId: p1.id)],
-                   content = contentHash("another text"),
+                   content = contentHash("another text"), print = textPrint("another text"),
                    references = @[Reference(doi: "10.1/cited", text: "Cited, A work")])
 let anaSign4 = put(0, ana, signoffRecord(ana.signSignoff(p4.id)))
 let p4Entry = put(0, ana, paperRecord(p4), cites = @[anaSign4.hashOf])

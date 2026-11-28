@@ -33,7 +33,7 @@ block:
   var l = replay(log)
   let paper = makePaper("Replayed", @[alice.keyId],
                         @[Citation(paperId: l.genesisDoi["10.11/genesis"])],
-                        content = contentHash("text"))
+                        content = contentHash("text"), print = textPrint("text"))
   log.add signoffRecord(alice.signSignoff(paper.id))
   log.add paperRecord(paper)
   for r in [bob, carol, dave]:
@@ -88,7 +88,7 @@ block:
   var l = replay(log)
   let cites = @[Citation(paperId: l.genesisDoi["10.12/genesis"])]
   let paper = makePaper("With Fay", @[alice.keyId, bob.keyId, fay], cites,
-                        content = contentHash("fay"))
+                        content = contentHash("fay"), print = textPrint("fay"))
   log.add signoffRecord(alice.signSignoff(paper.id))
   l = replay(log)
   check "an ORCID-only co-author needs a consent",
@@ -108,7 +108,7 @@ block:
   check "consents cover the ORCID-only and the silent co-author",
     l.missingSignoffs(paper).len == 0
   let outsider = makePaper("With Fay", @[carol.keyId, bob.keyId, fay], cites,
-                           content = contentHash("fay"))
+                           content = contentHash("fay"), print = textPrint("fay"))
   check "a consent counts only from an author who signed off",
     fay in l.missingSignoffs(outsider)
   log.add paperRecord(paper)
@@ -152,7 +152,7 @@ block:
   let a = newIdentity("0000-0002-1825-0097")
   var g = newLedger(100, @[a.keyId])
   g.requireSignatures = true
-  let pre = makePaper("Early", @[a.keyId], @[], content = contentHash("early"))
+  let pre = makePaper("Early", @[a.keyId], @[], content = contentHash("early"), print = textPrint("early"))
   var log = @[genesisRecord(g), declarationRecord(a.declare("2026-11-26")),
               signoffRecord(a.signSignoff(pre.id)), preprintRecord(pre, "abc123")]
   log[^1]["at"] = %7000

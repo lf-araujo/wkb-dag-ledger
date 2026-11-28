@@ -43,7 +43,11 @@ proc stateLeaves*(l: Ledger): seq[Leaf] =
     result.add ("pending/" & reg.paper.id, $(%*{
       "paper": paperRecord(reg.paper), "candidates": reg.candidates,
       "extensions": reg.extensions, "drawnAt": reg.drawnAt, "revision": reg.revision,
-      "reviewers": reviewers, "due": reg.reviewDue(l)}))
+      "reviewers": reviewers, "due": reg.reviewDue(l), "contested": reg.contested,
+      "needed": l.acceptancesNeeded(reg), "resubmits": reg.resubmits}))
+  for id, c in l.closed:
+    result.add ("closed/" & id, $(%*{"declined": c.declined, "why": c.why, "at": c.at,
+      "final": c.final, "resubmitted": c.resubmitted, "seed": c.seed}))
   for id, list in l.signoffs:
     var who: seq[string]
     for s in list: who.add s.signer

@@ -116,9 +116,9 @@ block:
   let cites = @[Citation(paperId: l.genesisDoi["10.7/genesis"])]
 
   let v1 = makePaper("Joint Paper", @[alice.keyId, bob.keyId], cites,
-                     content = contentHash("draft one"))
+                     content = contentHash("draft one"), print = textPrint("draft one"))
   let v2 = makePaper("Joint Paper", @[alice.keyId, bob.keyId], cites,
-                     content = contentHash("draft two"))
+                     content = contentHash("draft two"), print = textPrint("draft two"))
   check "content hash changes the id", v1.id != v2.id
   check "no content keeps the old id",
     makePaper("T", @["a"], cites).id == paperHash("T", @["a"], cites)

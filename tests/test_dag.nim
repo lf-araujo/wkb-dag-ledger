@@ -231,14 +231,15 @@ block:
 
 # -- reviewer pay: every completed review, not only acceptances ----------------
 block:
-  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox", "erin@tox"])
+  var l = newLedger(1000, @["alice@tox", "bob@tox", "carol@tox", "dave@tox", "erin@tox",
+                           "fay@tox", "gus@tox"])
   l.importPaper("10.8/genesis", "G8", @["elder@tox"])
   let p = makePaper("Pay Test", @["alice@tox"],
                     @[Citation(paperId: l.genesisDoi["10.8/genesis"])])
   l.submit(p)
-  for r in ["bob@tox", "carol@tox", "dave@tox"]:
-    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
   l.addReview(p.id, Review(paperId: p.id, reviewerId: "erin@tox", verdict: rvReject))
+  for r in ["bob@tox", "carol@tox", "dave@tox", "fay@tox", "gus@tox"]:   # 5 outweigh it
+    l.addReview(p.id, Review(paperId: p.id, reviewerId: r, verdict: rvAccept))
   let erinBefore = l.balances["erin@tox"]
   var reg = l.pending[0]
   l.commit(reg)
@@ -975,7 +976,7 @@ block:
   var l = newLedger(60, @["bob@tox", "carol@tox", "dave@tox"])
   l.faucet("newbie@tox")
   let supply = l.supply
-  let pre = makePaper("A preprint", @["newbie@tox"], @[], content = contentHash("draft"))
+  let pre = makePaper("A preprint", @["newbie@tox"], @[], content = contentHash("draft"), print = textPrint("draft"))
   l.postPreprint(pre)
   check "a preprint needs no DAG citation and pays the treasury",
     l.isPreprint(pre.id) and l.balances[treasuryId] == preprintFee and
@@ -993,13 +994,13 @@ block:
   check "without its text's hash, refused",
     l.validatePreprint(makePaper("No text", @["bob@tox"], @[])).len > 0
   check "a stranger cannot post", l.validatePreprint(makePaper("X", @["stranger@tox"], @[],
-    content = contentHash("x"))).len > 0
+    content = contentHash("x"), print = textPrint("x"))).len > 0
   # a reviewed paper cannot cite it as an edge: it pays nobody
   check "a submission cannot cite a preprint as an edge",
     l.validate(makePaper("Cites it", @["bob@tox"], @[Citation(paperId: pre.id)])).len > 0
   # the same paper can still go to review
   let inaugural = makePaper("A preprint", @["newbie@tox"], @[],
-                            content = contentHash("draft"),
+                            content = contentHash("draft"), print = textPrint("draft"),
                             references = @[Reference(text: "Nakamoto 2008")])
   l.transfer("bob@tox", "newbie@tox", 10 * coinUnit)
   l.submit(inaugural)
@@ -1009,10 +1010,10 @@ block:
   for i in 1 .. preprintsPerMonth:
     l.postPreprint(makePaper("Burst " & $i, @["bob@tox"], @[], content = contentHash($i)))
   check "the monthly limit holds", l.validatePreprint(makePaper("One more", @["bob@tox"], @[],
-    content = contentHash("more"))).startsWith("at most")
+    content = contentHash("more"), print = textPrint("more"))).startsWith("at most")
   l.now += monthSeconds + 1
   check "and lifts after 30 days", l.validatePreprint(makePaper("One more", @["bob@tox"], @[],
-    content = contentHash("more"))) == ""
+    content = contentHash("more"), print = textPrint("more"))) == ""
   # signed ledgers: every author signs off first
   let a = newIdentity("0000-0002-1825-0097")
   let b = newIdentity("0000-0002-1694-233X")
@@ -1020,7 +1021,7 @@ block:
   s.requireSignatures = true
   s.recordDeclaration(a.declare("2026-11-26"))
   s.recordDeclaration(b.declare("2026-11-26"))
-  let two = makePaper("Two authors", @[a.keyId, b.keyId], @[], content = contentHash("t"))
+  let two = makePaper("Two authors", @[a.keyId, b.keyId], @[], content = contentHash("t"), print = textPrint("t"))
   s.recordSignoff(a.signSignoff(two.id))
   check "a co-author's missing sign-off blocks it",
     s.validatePreprint(two).startsWith("missing sign-off")

@@ -268,6 +268,47 @@ reviewed paper exists yet, which everything after can cite.
 Mendeley keep in the .docx (CSL JSON, with the DOI), falling back to DOIs
 and =dag:= ids in the text; wkbenchless takes them from the =.bib=.
 
+*** A rejection raises the bar
+Decided 2026-11-28. One reviewer rejecting must not sink a paper on its
+own, nor be ignored by the next version.
+- The first rejection adds =minReviewers= (3) seats to the draw, from
+  further down the same seeded order, with a new window. The paper then
+  needs 3 acceptances plus 2 per /standing/ rejection: 5 of 6 seats. A
+  rejection stands until that same reviewer (the same link tag; tags
+  survive revisions) accepts a later version; then the bar drops back.
+  Send-back and abstain do not count.
+- One round: after the rejection the authors may revise once. The paper
+  is /declined/ when a second reviewer's rejection stands, or when the
+  version under review can no longer reach its acceptances (every seat
+  not yet reviewed counted as one) and it was already revised once since
+  the rejection, or its window closed without that revision. The ledger
+  checks the window on every record (a closing window is no record).
+- Withdrawing after a rejection is a decline. Withdrawing after reviews
+  with no rejection is not, but the paper is kept: a lookalike of it goes
+  back to the same draw (same seed, same reviewers), with no higher bar
+  and no wait, so withdrawing cannot buy fresh reviewers. Withdrawing
+  before any review leaves nothing.
+- A declined paper may come back once (=dag-resubmission=, signed by an
+  author, the same authors, with a response to the reviews), from 90 days
+  after the decline: the same draw, the rejecter included, six seats, five
+  acceptances, one round with no revision. A resubmission declined is
+  final. A declined paper cannot be posted as a preprint.
+- Lookalikes. A paper's id hashes its text, so one changed word gives a
+  new id and, the id seeding the draw, new reviewers. Each paper therefore
+  carries a fingerprint of its text (=wkbprint=: a MinHash, 64 slots, of
+  its three-word shingles; in the id when present, required on signed
+  ledgers for papers that carry their text's hash). A paper is a
+  lookalike of a closed one when the text is the same, the fingerprints
+  agree on at least 40% of the slots, or the title is the same with an
+  author in common; at 90% it counts as unchanged. A lookalike of a
+  declined paper is refused except as its resubmission, and an unchanged
+  one even then.
+- Not yet: reviewers' Cartouche does not yet check the fingerprint
+  against the copy it receives (a forged fingerprint dodges the lookalike
+  check); a contested paper in a network with too few people to fill its
+  seats waits (the draw keeps its height, so it does not grow with the
+  pool).
+
 *** Coins have decimals
 Balances, fees and pay are integers counted in micro-coins (=coinUnit=,
 one millionth of a coin), shown with decimals: exact arithmetic, so every
@@ -288,7 +329,9 @@ by largest remainder, so no unit is lost.
   funder's account, see below). Splits are by
   largest remainder: nothing is burned, nothing lost.
 - /Rejection, send-back, or a paper never finished/ costs nothing; a
-  revision does not pay again. /Withdrawal/ (=dag-withdraw=, signed by any
+  revision does not pay again. A rejection does raise the price of
+  acceptance: the added seats (see "A rejection raises the bar") are paid
+  for by the first author, the reviewers' 30% again, charged with the fee. /Withdrawal/ (=dag-withdraw=, signed by any
   author) takes a paper out of review and releases its reserved fee;
   nobody is charged or paid, and the record stays on the log.
 - /The faucet/ mints 5 coins once per ORCID iD (not per key), claimed by

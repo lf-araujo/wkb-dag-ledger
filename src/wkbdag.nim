@@ -31,8 +31,8 @@
 
 import std/[tables, strutils, sequtils, algorithm]
 import checksums/sha1         # std/sha1 is deprecated (moves out of stdlib)
-import wkbbib, wkbidentity
-export wkbidentity
+import wkbbib, wkbidentity, wkbprint
+export wkbidentity, wkbprint
 
 const
   minReviewers* = 3            ## the consensus threshold
@@ -48,6 +48,9 @@ const
   daySeconds* = 86_400'i64
   defaultReviewDays* = 21                ## the review window: drawn reviewers have
                                          ## this long before the draw may widen
+  resubmitWaitDays* = 90                 ## a declined paper may come back once, after this
+  samePrint* = 0.9                       ## fingerprint similarity: the same text (unchanged)
+  likePrint* = 0.4                       ## ... the same work (a lookalike)
   defaultDrawSize* = 3 * minReviewers  ## K: candidates drawn per paper
   defaultDrawMin* = 2 * minReviewers   ## below this many, the paper waits
   defaultCouncilSeats* = 25
@@ -103,6 +106,8 @@ type
     imported*: bool           ## imported by DOI, not reviewed on the DAG
     authorOrcids*: seq[string]   ## imported: each author's ORCID iD or ""
     artifacts*: seq[Artifact]    ## data/code/lockfiles behind the results (in the id)
+    print*: string               ## the text's fingerprint (wkbprint; in the id when
+                                 ## present): tells a lookalike of a declined paper
 
   Preprint* = object
     ## A paper posted without review: a public, timestamped record that this
@@ -173,6 +178,32 @@ type
     responses*: seq[string]     ## per revision: the authors' response letter
                                 ## (archive address, "" if none)
     history*: seq[PaperId]      ## the earlier versions' ids, oldest first
+    contested*: bool            ## a reviewer rejected it: `minReviewers` more seats,
+                                ## two more acceptances per standing rejection
+    contestRevision*: int       ## the revision it was rejected on (one more allowed)
+    extraFee*: int              ## charged on acceptance for the added seats
+    resubmits*: PaperId         ## a resubmission: the declined paper it answers
+    countFrom*: int             ## `previous` from here count towards rejections
+                                ## (a resubmission starts its own count)
+    pinned*: bool               ## drawn at `height`/`trustAt` given (a lookalike or
+                                ## resubmission keeps its predecessor's reviewers)
+
+  Closed* = object
+    ## A paper that left review without acceptance after it had reviews:
+    ## declined, or withdrawn by its authors. A lookalike of it (wkbprint)
+    ## goes back to its draw; a declined one may come back once, as its
+    ## resubmission, `resubmitWaitDays` later.
+    paper*: Paper
+    seed*: PaperId
+    height*, trustAt*: int
+    at*: int64                  ## when it closed
+    reviews*: seq[Review]       ## every version's reviews, in order
+    history*: seq[PaperId]      ## earlier versions
+    revision*: int
+    declined*: bool             ## declined (else withdrawn)
+    why*: string
+    final*: bool                ## a resubmission declined: it cannot come back
+    resubmitted*: bool          ## it came back once already
 
   Endorsement* = object
     ## "I vouch for this researcher as a reviewer" (IDEBT's endorsement), or
@@ -269,6 +300,7 @@ type
     endorsements*: seq[Endorsement]      ## in the order recorded
     trustFloor*: int64                   ## least IDEBT trust to be drawn (in
                                          ## trustUnit parts; 0: no floor)
+    closed*: Table[PaperId, Closed]      ## declined, or withdrawn after reviews
 
 proc formatCoins*(units: int): string =
   ## Micro-coins as coins with decimals, trailing zeros dropped: "10",
@@ -287,10 +319,11 @@ proc formatCoins*(units: int): string =
 proc paperHash*(title: string; authors: seq[string];
                 citations: seq[Citation]; content = "";
                 references: seq[Reference] = @[];
-                artifacts: seq[Artifact] = @[]): PaperId =
+                artifacts: seq[Artifact] = @[]; print = ""): PaperId =
   ## A deterministic, self-certifying ID: the same content always hashes
   ## to the same ID, so peers independently verify identity. The content
-  ## hash enters only when present, so papers without one keep their IDs.
+  ## hash and fingerprint enter only when present, so papers without them
+  ## keep their IDs.
   var text = title & "\n"
   for a in authors: text.add a & "\n"
   for c in citations: text.add c.paperId & "\n"
@@ -299,6 +332,7 @@ proc paperHash*(title: string; authors: seq[string];
     text.add(if r.doi.len > 0: "ref doi:" & r.doi.toLowerAscii else: "ref text:" & r.text)
     text.add "\n"
   for a in artifacts: text.add "artifact " & a.address & " " & a.name & "\n"
+  if print.len > 0: text.add "print " & print & "\n"
   $secureHash(text)
 
 proc contentHash*(manuscript: string): string =
@@ -309,13 +343,13 @@ proc makePaper*(title: string; authors: seq[string];
                 citations: seq[Citation];
                 fee = defaultFee; content = "";
                 references: seq[Reference] = @[];
-                artifacts: seq[Artifact] = @[]): Paper =
+                artifacts: seq[Artifact] = @[]; print = ""): Paper =
   ## Build a Paper with its self-certifying ID (the hash covers title +
   ## authors + citations + content hash, so the same content always yields
   ## the same node).
-  Paper(id: paperHash(title, authors, citations, content, references, artifacts),
+  Paper(id: paperHash(title, authors, citations, content, references, artifacts, print),
         title: title, authors: authors, citations: citations, fee: fee,
-        content: content, references: references, artifacts: artifacts)
+        content: content, references: references, artifacts: artifacts, print: print)
 
 # -- validation ---------------------------------------------------------------
 proc edgesOf*(l: Ledger; p: Paper): seq[PaperId] =
@@ -339,17 +373,57 @@ proc lockedFees*(l: Ledger; id: string; skip: PaperId = ""): int =
   for reg in l.pending:
     if reg.paper.id != skip and reg.paper.authors.len > 0 and
        reg.paper.authors[0] == id:
-      result += reg.paper.fee
+      result += reg.paper.fee + reg.extraFee
 
 proc available*(l: Ledger; id: string; skip: PaperId = ""): int =
   ## A balance minus the fees it has reserved (`skip`: a paper not to count,
   ## e.g. the version a revision replaces).
   l.balances.getOrDefault(id, 0) - l.lockedFees(id, skip)
 
-proc validate*(l: Ledger; p: Paper; replacing: PaperId = ""): string =
+proc normTitle(t: string): string =
+  for c in t:
+    if c.isAlphaNumeric or ord(c) >= 0x80: result.add c.toLowerAscii
+
+proc closedLike*(l: Ledger; p: Paper; skip: PaperId = ""): PaperId =
+  ## The closed paper (declined, or withdrawn after reviews) that `p` is a
+  ## lookalike of, the closest one; "" if none. The same text, a fingerprint
+  ## at least `likePrint` alike, or the same title with an author in common.
+  var best = -1.0
+  for id, c in l.closed:
+    if id == skip: continue
+    var score = similarity(p.print, c.paper.print)
+    if p.content.len > 0 and p.content == c.paper.content: score = 1.0
+    if normTitle(p.title) == normTitle(c.paper.title) and
+       p.authors.anyIt(it in c.paper.authors): score = max(score, likePrint)
+    if score >= likePrint and score > best:
+      best = score
+      result = id
+
+proc unchangedFrom*(p, old: Paper): bool =
+  ## `p` is `old` again: the same text, or a fingerprint `samePrint` alike.
+  (p.content.len > 0 and p.content == old.content) or similarity(p.print, old.print) >= samePrint
+
+proc daysLeft(l: Ledger; until: int64): int64 = max(1'i64, (until - l.now + daySeconds - 1) div daySeconds)
+
+proc validate*(l: Ledger; p: Paper; replacing: PaperId = ""; resubmitting: PaperId = ""): string =
   ## Check a paper against the DAG. Returns "" if valid, else an error.
+  ## A lookalike of a declined paper is refused (it may come back once, as
+  ## its resubmission: `resubmitting`).
   if p.title.len == 0: return "empty title"
   if p.authors.len == 0: return "no authors"
+  if l.requireSignatures and p.content.len > 0 and p.print.len == 0:
+    return "the paper carries no fingerprint of its text"
+  if replacing.len == 0:
+    let like = l.closedLike(p, resubmitting)
+    if like.len > 0 and l.closed[like].declined:
+      let c = l.closed[like]
+      if c.final or c.resubmitted:
+        return "this paper was declined in review and came back once already: " &
+               "it cannot be submitted again"
+      let wait = c.at + resubmitWaitDays * daySeconds
+      return "this paper was declined in review (" & c.why & "): it can come back once, " &
+             "answering the reviews, as its resubmission" &
+             (if l.now < wait: ", in " & $l.daysLeft(wait) & " days" else: "")
   if p.citations.len == 0 and p.references.len == 0:
     return "no references (a paper must cite something)"
   if l.papers.hasKey(p.id): return "paper already registered"
@@ -666,20 +740,25 @@ proc drawOrder*(l: Ledger; p: Paper; seed: PaperId; height: int; trustAt = -1): 
   ranked.sort()
   ranked.mapIt(it[1])
 
+proc seats*(l: Ledger; reg: Registration): int =
+  ## How many candidates the draw holds: K per draw and extension, and
+  ## `minReviewers` more once a reviewer rejected it.
+  l.drawSize * (1 + reg.extensions) + (if reg.contested: minReviewers else: 0)
+
 proc drawCandidates*(l: Ledger; reg: var Registration): bool =
   ## Draw (or extend) the candidate set at the current height. False, and
   ## no candidates, while the pool after conflicts is below `drawMin`: the
   ## paper waits rather than going out with weak anonymity.
   if reg.seed.len == 0: reg.seed = reg.paper.id
-  let height = if reg.candidates.len > 0: reg.height else: l.order.len
-  if reg.candidates.len == 0: reg.trustAt = l.endorsements.len
+  let height = if reg.candidates.len > 0 or reg.pinned: reg.height else: l.order.len
+  if reg.candidates.len == 0 and not reg.pinned: reg.trustAt = l.endorsements.len
   let order = l.drawOrder(reg.paper, reg.seed, height, reg.trustAt)
   if order.len < l.drawMin:
     reg.candidates.setLen 0
     return false
   if reg.candidates.len == 0: reg.drawnAt = l.now     # the review window opens
   reg.height = height
-  reg.candidates = order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
+  reg.candidates = order[0 ..< min(order.len, l.seats(reg))]
   reg.byField = l.routedByField(reg.paper, height, reg.trustAt)
   true
 
@@ -688,7 +767,7 @@ proc verifyDraw*(l: Ledger; reg: Registration): bool =
   ## extensions; true if it matches the one recorded.
   if reg.candidates.len == 0: return true
   let order = l.drawOrder(reg.paper, reg.seed, reg.height, reg.trustAt)
-  reg.candidates == order[0 ..< min(order.len, l.drawSize * (1 + reg.extensions))]
+  reg.candidates == order[0 ..< min(order.len, l.seats(reg))]
 
 proc extendDraw*(l: var Ledger; paperId: PaperId) =
   ## Too few candidates took the paper up: widen the set by another `K`
@@ -713,6 +792,65 @@ proc reviewDue*(reg: Registration; l: Ledger): int64 =
   ## pool (no window yet).
   if reg.candidates.len == 0: 0'i64 else: reg.drawnAt + l.reviewWindow
 
+proc rejecters*(reg: Registration): seq[string] =
+  ## The reviewers whose rejection stands: they rejected a version that
+  ## counts (see `countFrom`) and have not accepted one since.
+  for r in reg.previous[min(reg.countFrom, reg.previous.len) .. ^1] & reg.reviews:
+    if r.verdict == rvReject:
+      if r.reviewerId notin result: result.add r.reviewerId
+    elif r.verdict == rvAccept:
+      result.keepItIf(it != r.reviewerId)
+
+proc acceptancesNeeded*(l: Ledger; reg: Registration): int =
+  ## `minReviewers`, and two more per standing rejection; a resubmission
+  ## starts with one standing (it answers a decline).
+  result = minReviewers + 2 * reg.rejecters.len
+  if reg.resubmits.len > 0: result = max(result, minReviewers + 2)
+
+proc acceptances*(reg: Registration): int =
+  ## Distinct reviewers accepting the version under review.
+  var seen: seq[string]
+  for r in reg.reviews:
+    if r.verdict == rvAccept and r.reviewerId notin seen: seen.add r.reviewerId
+  seen.len
+
+proc whyDecline*(l: Ledger; reg: Registration): string =
+  ## Why the paper is declined now ("" while it is not): two reviewers'
+  ## rejections stand; or, after a rejection, the version under review can
+  ## no longer reach its acceptances (counting every seat not yet reviewed
+  ## as one) and it was already revised once since (or is a resubmission),
+  ## or its window closed without that revision.
+  if reg.rejecters.len >= 2: return "two reviewers rejected it"
+  if not reg.contested: return ""
+  let needed = l.acceptancesNeeded(reg)
+  let open = max(0, l.seats(reg) - reg.reviews.len)
+  if reg.acceptances + open >= needed: return ""
+  if reg.resubmits.len > 0 or reg.revision > reg.contestRevision:
+    return "after a rejection, the next round fell short of " & $needed & " acceptances"
+  if reg.candidates.len > 0 and l.now >= reg.reviewDue(l):
+    return "after a rejection, short of " & $needed & " acceptances and not revised in time"
+  ""
+
+proc close(l: var Ledger; i: int; declined: bool; why: string) =
+  ## Take pending paper `i` out of review into `closed`.
+  let reg = l.pending[i]
+  l.closed[reg.paper.id] = Closed(paper: reg.paper, seed: reg.seed, height: reg.height,
+    trustAt: reg.trustAt, at: l.now, reviews: reg.previous & reg.reviews,
+    history: reg.history, revision: reg.revision, declined: declined, why: why,
+    final: declined and reg.resubmits.len > 0)
+  l.pending.delete i
+
+proc declineDue*(l: var Ledger): seq[PaperId] =
+  ## Decline every pending paper `whyDecline` names (run as time passes:
+  ## a window closing is no record of its own). Returns their ids.
+  var i = l.pending.len - 1
+  while i >= 0:
+    let why = l.whyDecline(l.pending[i])
+    if why.len > 0:
+      result.add l.pending[i].paper.id
+      l.close(i, declined = true, why)
+    dec i
+
 proc whyNotExtend*(l: Ledger; paperId: PaperId): string =
   ## "" when the draw of `paperId` may widen now: it is pending and drawn,
   ## its review window has closed, and it has fewer than `minReviewers`
@@ -722,7 +860,7 @@ proc whyNotExtend*(l: Ledger; paperId: PaperId): string =
   for reg in l.pending:
     if reg.paper.id != paperId: continue
     if reg.candidates.len == 0: return "not drawn yet (waiting for a larger pool)"
-    if reg.reviews.len >= minReviewers: return "it has its reviews"
+    if reg.reviews.len >= l.acceptancesNeeded(reg): return "it has its reviews"
     if l.now < reg.reviewDue(l): return "the review window is still open"
     return ""
   "no pending registration for " & paperId
@@ -737,6 +875,14 @@ proc queue*(l: var Ledger; p: Paper) =
   ## Add a paper to `pending` without validation (a peer relaying a
   ## submission it already checked), drawing candidates when `byRule`.
   var reg = Registration(paper: p, seed: p.id)
+  let like = l.closedLike(p)
+  if like.len > 0 and not l.closed[like].declined:
+    # a lookalike of a paper withdrawn after reviews: the same draw (no
+    # reviewer shopping), its reviews kept as history, nothing counted
+    let c = l.closed[like]
+    reg.seed = c.seed; reg.height = c.height; reg.trustAt = c.trustAt; reg.pinned = true
+    reg.previous = c.reviews; reg.countFrom = c.reviews.len
+    reg.history = c.history & c.paper.id
   if l.byRule: discard l.drawCandidates(reg)
   l.pending.add reg
 
@@ -776,6 +922,12 @@ proc revise*(l: var Ledger; r: Revision) =
   let old = l.pending[i].paper
   if r.signer notin old.authors:
     raise newException(LedgerError, "a revision must come from one of the authors")
+  if l.pending[i].resubmits.len > 0:
+    raise newException(LedgerError, "a resubmission is not revised: it is accepted or declined as it is")
+  if l.pending[i].contested and l.pending[i].revision > l.pending[i].contestRevision:
+    raise newException(LedgerError, "it was revised once after the rejection already")
+  if r.paper.content.len > 0 and r.paper.content == old.content:
+    raise newException(LedgerError, "the revision is the same text")
   if not verify(r.signer, r.revisionText, r.signature):
     raise newException(LedgerError, "revision signature does not verify")
   if l.isRevoked(r.signer):
@@ -796,6 +948,71 @@ proc revise*(l: var Ledger; r: Revision) =
   l.pending[i].paper = r.paper
   if l.pending[i].candidates.len > 0:
     l.pending[i].drawnAt = l.now           # the reviewers get a new window
+
+type
+  Resubmission* = object
+    ## A declined paper coming back once, answering its reviews, at least
+    ## `resubmitWaitDays` after the decline: the same draw (the same
+    ## reviewers, the rejecter included), `minReviewers` + 2 acceptances of
+    ## `minReviewers` more seats, one round, no revision.
+    old*: PaperId               ## the declined paper
+    paper*: Paper
+    response*: string           ## archive address of the response to the reviews
+    signer*: string
+    signature*: string
+
+proc resubmissionText*(r: Resubmission): string =
+  "wkb-dag resubmission\nold " & r.old & "\nnew " & r.paper.id & "\nresponse " & r.response
+
+proc signResubmission*(id: Identity; old: PaperId; paper: Paper; response = ""): Resubmission =
+  result = Resubmission(old: old, paper: paper, response: response, signer: id.keyId)
+  result.signature = id.sign(result.resubmissionText)
+
+proc whyNotResubmit*(l: Ledger; old: PaperId): string =
+  ## "" when declined paper `old` may come back now, else why not.
+  if not l.closed.hasKey(old) or not l.closed[old].declined: return "not a declined paper: " & old
+  let c = l.closed[old]
+  if c.final or c.resubmitted: return "it came back once already"
+  let wait = c.at + resubmitWaitDays * daySeconds
+  if l.now < wait: return "it can come back " & $resubmitWaitDays & " days after the decline, in " &
+                          $l.daysLeft(wait) & " days"
+  ""
+
+proc resubmit*(l: var Ledger; r: Resubmission) =
+  ## Bring a declined paper back (see `Resubmission`). Refused unless
+  ## `whyNotResubmit` allows it, it is signed by an author, keeps the same
+  ## authors, is not the declined text again, validates, and (with
+  ## `requireSignatures`) every author signed off.
+  let why = l.whyNotResubmit(r.old)
+  if why.len > 0: raise newException(LedgerError, why)
+  let c = l.closed[r.old]
+  if r.signer notin c.paper.authors:
+    raise newException(LedgerError, "a resubmission must come from one of the authors")
+  if not verify(r.signer, r.resubmissionText, r.signature):
+    raise newException(LedgerError, "resubmission signature does not verify")
+  if l.isRevoked(r.signer):
+    raise newException(LedgerError, "resubmission by a revoked key")
+  if r.paper.authors.sorted != c.paper.authors.sorted:
+    raise newException(LedgerError, "a resubmission keeps the same authors")
+  if r.paper.unchangedFrom(c.paper):
+    raise newException(LedgerError, "it is unchanged since it was declined")
+  let err = l.validate(r.paper, resubmitting = r.old)
+  if err.len > 0: raise newException(LedgerError, err)
+  if l.requireSignatures:
+    let missing = l.missingSignoffs(r.paper)
+    if missing.len > 0:
+      raise newException(LedgerError, "missing sign-off from " & missing.join(", "))
+  var reg = Registration(paper: r.paper, seed: c.seed, height: c.height, trustAt: c.trustAt,
+                         pinned: true, contested: true, resubmits: r.old,
+                         previous: c.reviews, countFrom: c.reviews.len,
+                         history: c.history & c.paper.id, revision: c.revision + 1,
+                         responses: @[r.response])
+  reg.contestRevision = reg.revision
+  let a = r.paper.authors[0]
+  reg.extraFee = max(0, min(r.paper.fee * reviewerShare div 100, l.available(a) - r.paper.fee))
+  if l.byRule: discard l.drawCandidates(reg)
+  l.closed[r.old].resubmitted = true
+  l.pending.add reg
 
 proc historyText*(paperId: PaperId; address: string; publication = ""): string =
   result = "wkb-dag history\npaper " & paperId & "\ndocument " & address
@@ -869,8 +1086,14 @@ proc withdraw*(l: var Ledger; paperId: PaperId; signer, signature: string) =
     raise newException(LedgerError, "only an author can withdraw a paper")
   if not verify(signer, withdrawText(paperId), signature):
     raise newException(LedgerError, "withdrawal signature does not verify")
-  l.pending.delete i
   l.withdrawn.add paperId
+  let reg = l.pending[i]
+  if reg.contested:                        # after a rejection: a decline
+    l.close(i, declined = true, "withdrawn after a reviewer rejected it")
+  elif reg.previous.len + reg.reviews.len > 0:
+    l.close(i, declined = false, "withdrawn")   # a lookalike goes back to this draw
+  else:
+    l.pending.delete i
 
 # -- preprints -------------------------------------------------------------------
 proc isPreprint*(l: Ledger; id: PaperId): bool =
@@ -894,6 +1117,11 @@ proc validatePreprint*(l: Ledger; p: Paper): string =
   if p.content.len == 0: return "a preprint carries the hash of its text"
   if l.preprints.hasKey(p.id): return "already posted as a preprint"
   if l.papers.hasKey(p.id): return "already on the DAG, reviewed"
+  if l.requireSignatures and p.content.len > 0 and p.print.len == 0:
+    return "the paper carries no fingerprint of its text"
+  let like = l.closedLike(p)
+  if like.len > 0 and l.closed[like].declined:
+    return "this paper was declined in review: it cannot be posted as a preprint"
   for c in p.citations:
     if not l.papers.hasKey(c.paperId) and not l.preprints.hasKey(c.paperId):
       return "cites unregistered paper: " & c.paperId
@@ -1122,6 +1350,18 @@ proc addReview*(l: var Ledger; paperId: PaperId; r: Review) =
     if existing.reviewerId == r.reviewerId:
       raise newException(LedgerError, "duplicate review from " & r.reviewerId)
   l.pending[i].reviews.add r
+  if r.verdict == rvReject and not l.pending[i].contested:
+    # the first rejection: more seats, a higher bar, a new window
+    l.pending[i].contested = true
+    l.pending[i].contestRevision = l.pending[i].revision
+    let p = l.pending[i].paper
+    l.pending[i].extraFee = max(0, min(p.fee * reviewerShare div 100,
+                                       l.available(p.authors[0])))
+    if l.pending[i].candidates.len > 0:
+      discard l.drawCandidates(l.pending[i])
+      l.pending[i].drawnAt = l.now
+  let why = l.whyDecline(l.pending[i])
+  if why.len > 0: l.close(i, declined = true, why)
 
 proc acceptCount*(reg: Registration): int =
   ## How many reviews carry an accepting verdict.
@@ -1136,13 +1376,9 @@ proc reproducedCount*(reg: Registration): tuple[yes, no: int] =
     elif r.reproduced == "no": inc result.no
 
 proc readyToCommit*(l: Ledger; reg: Registration): bool =
-  ## True once at least `minReviewers` DISTINCT reviewers accepted (one
-  ## reviewer reviewing twice still counts once).
-  var accepted: seq[string]
-  for r in reg.reviews:
-    if r.verdict == rvAccept and r.reviewerId notin accepted:
-      accepted.add r.reviewerId
-  accepted.len >= minReviewers
+  ## True once enough DISTINCT reviewers accepted the version under review
+  ## (`acceptancesNeeded`: `minReviewers`, two more per standing rejection).
+  reg.rejecters.len < 2 and reg.acceptances >= l.acceptancesNeeded(reg)
 
 proc apportion*(total: int; weights: openArray[int]): seq[int] =
   ## Split `total` coins in proportion to `weights` by largest remainder:
@@ -1184,16 +1420,17 @@ proc commit*(l: var Ledger; reg: var Registration) =
   ## LedgerError on too few acceptances.
   if not l.readyToCommit(reg):
     raise newException(LedgerError,
-      "not enough acceptances: " & $reg.acceptCount & "/" & $minReviewers)
+      "not enough acceptances: " & $reg.acceptances & "/" & $l.acceptancesNeeded(reg))
   let p = reg.paper
-  l.balances[p.authors[0]] = l.balances.getOrDefault(p.authors[0], 0) - p.fee
+  let charged = p.fee + reg.extraFee                 # the added seats are paid too
+  l.balances[p.authors[0]] = l.balances.getOrDefault(p.authors[0], 0) - charged
   if l.feeCredit.hasKey(p.authors[0]):             # faucet coins are spent first
-    let left = max(0, l.feeCredit[p.authors[0]] - p.fee)
+    let left = max(0, l.feeCredit[p.authors[0]] - charged)
     if left == 0: l.feeCredit.del p.authors[0] else: l.feeCredit[p.authors[0]] = left
   # split the fee: (100 - reviewerShare)% to cited authors,
   #                reviewerShare% to the reviewers
   let citedPortion = p.fee * (100 - reviewerShare) div 100
-  let reviewPortion = p.fee - citedPortion
+  let reviewPortion = p.fee - citedPortion + reg.extraFee
   let edges = l.edgesOf(p)
   if edges.len == 0 and citedPortion > 0:
     # nothing on the DAG to pay (an inaugural paper citing only references

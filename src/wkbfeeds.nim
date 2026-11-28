@@ -300,7 +300,7 @@ proc referenceDois*(record: JsonNode): seq[string] =
   ## The DOIs a paper record (or a revision's paper) cites: witnesses import
   ## those not on the ledger yet from Crossref, writing the imports in their
   ## own feeds.
-  let paper = if record{"t"}.getStr == rkRevision: record{"paper"} else: record
+  let paper = if record{"t"}.getStr in [rkRevision, rkResubmission]: record{"paper"} else: record
   for r in paper{"references"}.getElems:
     let doi = r{"doi"}.getStr.toLowerAscii
     if doi.len > 0 and doi notin result: result.add doi

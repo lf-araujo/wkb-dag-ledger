@@ -48,7 +48,7 @@ check "faucet refused for a key not on its ORCID record (" & why & ")",
 
 # the inaugural paper: sign-off, submission, three accepting reviews
 let p1 = makePaper("The inaugural paper", @[alice.keyId], @[],
-                   content = contentHash("whitepaper text"),
+                   content = contentHash("whitepaper text"), print = textPrint("whitepaper text"),
                    references = @[Reference(text: "Nakamoto 2008")])
 discard postRecord(leader, signoffRecord(alice.signSignoff(p1.id)))
 echo "submit: ", postRecord(leader, paperRecord(p1))
@@ -62,7 +62,7 @@ check "the clock runs (genesis stamped)", l.genesisAt > 0 and l.now >= l.genesis
 
 # a second paper cites the first; then its author withdraws it
 let p2 = makePaper("A follow-up", @[bob.keyId], @[Citation(paperId: p1.id)],
-                   content = contentHash("follow-up"))
+                   content = contentHash("follow-up"), print = textPrint("follow-up"))
 discard postRecord(leader, signoffRecord(bob.signSignoff(p2.id)))
 discard postRecord(leader, paperRecord(p2))
 (l, height, root) = pullLedger(leader)

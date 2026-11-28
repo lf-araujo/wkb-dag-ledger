@@ -229,7 +229,7 @@ proc handle(a: Archive; req: Request) {.async, gcsafe.} =
             return
         if record{"t"}.getStr == rkPaper:
           await a.importReferences(record)
-        elif record{"t"}.getStr == rkRevision and not record{"paper"}.isNil:
+        elif record{"t"}.getStr in [rkRevision, rkResubmission] and not record{"paper"}.isNil:
           await a.importReferences(record["paper"])
         let what = a.append(record)
         note what

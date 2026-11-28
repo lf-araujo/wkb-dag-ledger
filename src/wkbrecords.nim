@@ -33,9 +33,11 @@ const
   rkTransfer* = "dag-transfer"
   rkStand* = "dag-stand"
   rkPreprint* = "dag-preprint"
+  rkResubmission* = "dag-resubmission"
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff, rkConsent,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
-                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint]
+                  rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint,
+                  rkResubmission]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -94,11 +96,12 @@ proc consentRecord*(c: Consent): JsonNode =
      "signature": c.signature}
 
 proc paperRecord*(p: Paper; extensions = 0): JsonNode =
-  %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
+  result = %*{"t": rkPaper, "id": p.id, "title": p.title, "authors": p.authors,
      "content": p.content, "blob": p.blob, "extensions": extensions,
      "references": p.references.mapIt(%*{"doi": it.doi, "text": it.text}),
      "artifacts": p.artifacts.mapIt(%*{"name": it.name, "address": it.address}),
      "citations": p.citations.mapIt(%*{"paperId": it.paperId, "doi": it.doi})}
+  if p.print.len > 0: result["print"] = %p.print
 
 proc preprintRecord*(p: Paper; publication = ""): JsonNode =
   ## A paper posted without review (its authors' sign-offs go first);
@@ -116,6 +119,10 @@ proc reviewRecord*(r: Review): JsonNode =
 
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
+
+proc resubmissionRecord*(r: Resubmission): JsonNode =
+  %*{"t": rkResubmission, "old": r.old, "paper": paperRecord(r.paper),
+     "response": r.response, "signer": r.signer, "signature": r.signature}
 
 proc revisionRecord*(r: Revision): JsonNode =
   %*{"t": rkRevision, "old": r.old, "paper": paperRecord(r.paper),
@@ -206,7 +213,7 @@ proc paperOf*(j: JsonNode): Paper =
     artifacts.add Artifact(name: a{"name"}.getStr, address: a{"address"}.getStr)
   result = makePaper(j.str("title"), j.strs("authors"), citations,
                      content = j{"content"}.getStr, references = references,
-                     artifacts = artifacts)
+                     artifacts = artifacts, print = j{"print"}.getStr)
   if j{"id"}.getStr.len > 0 and j["id"].getStr != result.id:
     raise newException(LedgerError, "paper id does not match its content")
   result.blob = j{"blob"}.getStr
@@ -247,6 +254,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     let at = j["at"].getBiggestInt(0)
     if at < l.now: raise newException(LedgerError, "record time goes backwards")
     l.now = at
+    discard l.declineDue()            # review windows that closed meanwhile
   case kind
   of rkGenesis:
     var g = newLedger(j{"supply"}.getInt, j.strs("founders"),
@@ -303,7 +311,9 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
   of rkReview:
     let r = reviewOf(j)
     l.addReview(r.paperId, r)
-    if l.commitIfReady(r.paperId): "committed " & r.paperId
+    if l.closed.hasKey(r.paperId) and l.closed[r.paperId].declined:
+      "declined " & r.paperId & ": " & l.closed[r.paperId].why
+    elif l.commitIfReady(r.paperId): "committed " & r.paperId
     else: "review of " & r.paperId
   of rkRevision:
     if j{"paper"}.isNil: raise newException(LedgerError, "record lacks 'paper'")
@@ -312,6 +322,13 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkResubmission:
+    if j{"paper"}.isNil: raise newException(LedgerError, "record lacks 'paper'")
+    let r = Resubmission(old: j.str("old"), paper: paperOf(j["paper"]),
+                         response: j{"response"}.getStr, signer: j.str("signer"),
+                         signature: j.str("signature"))
+    l.resubmit(r)
+    "resubmitted " & r.old & " -> " & r.paper.id
   of rkTransfer:
     let (fromId, toId) = (j.str("from"), j.str("to"))
     let amount = j{"amount"}.getInt
