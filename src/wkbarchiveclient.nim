@@ -136,6 +136,8 @@ type
     needed*: int              ## acceptances it needs (5 after a rejection)
     contested*: bool          ## a reviewer rejected it
     seats*: int               ## reviewers drawn
+    wanted*: int              ## ... and the seats there are (more: the network is too
+                              ## small yet, the rest are drawn as people join)
     declined*: bool
     why*: string              ## why it was declined
     final*: bool              ## declined for good (a resubmission declined)
@@ -147,7 +149,8 @@ proc reviewsOf*(archive, paperId: string): ReviewsAnswer =
   let j = callJson(archive & "/reviews?paper=" & encodeUrl(paperId))
   result = ReviewsAnswer(reviews: j["reviews"].getElems, committed: j{"committed"}.getBool,
     history: j{"history"}.getStr, due: j{"due"}.getBiggestInt(0).int64,
-    needed: j{"needed"}.getInt(3), contested: j{"contested"}.getBool, seats: j{"seats"}.getInt)
+    needed: j{"needed"}.getInt(3), contested: j{"contested"}.getBool, seats: j{"seats"}.getInt,
+    wanted: j{"wanted"}.getInt)
   let c = j{"closed"}
   if not c.isNil and c.kind == JObject and c{"declined"}.getBool:
     result.declined = true

@@ -47,7 +47,7 @@ proc reviewsJson*(l: Ledger; pid: string; reviews: seq[JsonNode]): JsonNode =
   var extensions = 0
   var needed = minReviewers
   var contested = false
-  var seats = 0
+  var seats, wanted = 0
   for reg in l.pending:
     if reg.paper.id == pid:
       due = reg.reviewDue(l)
@@ -55,6 +55,7 @@ proc reviewsJson*(l: Ledger; pid: string; reviews: seq[JsonNode]): JsonNode =
       needed = l.acceptancesNeeded(reg)
       contested = reg.contested
       seats = reg.candidates.len
+      wanted = l.seats(reg)
   # declined (or withdrawn after reviews), and when it may come back
   var closed = newJNull()
   if l.closed.hasKey(pid):
@@ -68,7 +69,8 @@ proc reviewsJson*(l: Ledger; pid: string; reviews: seq[JsonNode]): JsonNode =
     if slot.startsWith(pid & "|"): inc unclaimed
   %*{"paper": pid, "committed": l.isCommitted(pid), "unclaimed": unclaimed,
      "due": due, "extensions": extensions, "reviews": reviews,
-     "needed": needed, "contested": contested, "seats": seats, "closed": closed,
+     "needed": needed, "contested": contested, "seats": seats, "wanted": wanted,
+     "closed": closed,
      "history": l.histories.getOrDefault(pid),
      "publication": l.publications.getOrDefault(pid), "revealed": revealed}
 

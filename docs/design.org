@@ -303,11 +303,19 @@ own, nor be ignored by the next version.
   author in common; at 90% it counts as unchanged. A lookalike of a
   declined paper is refused except as its resubmission, and an unchanged
   one even then.
-- Not yet: reviewers' Cartouche does not yet check the fingerprint
-  against the copy it receives (a forged fingerprint dodges the lookalike
-  check); a contested paper in a network with too few people to fill its
-  seats waits (the draw keeps its height, so it does not grow with the
-  pool).
+- Forged fingerprints: the ledger cannot read the text, so the drawn
+  reviewers check it. Each reviewer's Cartouche recomputes the content
+  hash and fingerprint from the Word copy it receives (the copy carries
+  its exact org text: Cartouche embeds it into a file written in Word) and,
+  if they differ, warns on the review that the paper is not the text it
+  was submitted with, suggesting a rejection.
+- Small networks: a draw short of its seats (the pool after conflicts
+  smaller than the seats, as after a rejection in a young network) takes
+  the next reviewers from a later pool whenever one grows (an accepted
+  paper's authors gain stake), appended after those already drawn
+  (=topUps=: the heights it took them at, so the draw still verifies);
+  they get a new window. Until then the paper waits: unfilled seats count
+  as possible acceptances, so it is not declined for want of people.
 
 *** Coins have decimals
 Balances, fees and pay are integers counted in micro-coins (=coinUnit=,

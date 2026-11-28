@@ -187,6 +187,8 @@ type
                                 ## (a resubmission starts its own count)
     pinned*: bool               ## drawn at `height`/`trustAt` given (a lookalike or
                                 ## resubmission keeps its predecessor's reviewers)
+    topUps*: seq[tuple[height, trustAt: int]]  ## the draw ran short of seats: later
+                                ## pools it took the next reviewers from, in order
 
   Closed* = object
     ## A paper that left review without acceptance after it had reviews:
@@ -745,6 +747,33 @@ proc seats*(l: Ledger; reg: Registration): int =
   ## `minReviewers` more once a reviewer rejected it.
   l.drawSize * (1 + reg.extensions) + (if reg.contested: minReviewers else: 0)
 
+proc drawSet(l: Ledger; reg: Registration): seq[string] =
+  ## The candidates a registration's draw gives: the first `seats` of the
+  ## order at its height, then, if that pool ran short, the next ones from
+  ## each later pool it topped up from, appended (nobody drawn is displaced).
+  let order = l.drawOrder(reg.paper, reg.seed, reg.height, reg.trustAt)
+  let want = l.seats(reg)
+  result = order[0 ..< min(order.len, want)]
+  for t in reg.topUps:
+    if result.len >= want: break
+    for id in l.drawOrder(reg.paper, reg.seed, t.height, t.trustAt):
+      if result.len >= want: break
+      if id notin result: result.add id
+
+proc topUp*(l: Ledger; reg: var Registration): bool =
+  ## A draw short of its seats (a small network, a rejection's added
+  ## seats) takes the next reviewers from today's pool, after the ones it
+  ## has. True if it found any (a new window opens for them).
+  if reg.candidates.len == 0 or reg.candidates.len >= l.seats(reg): return false
+  var trial = reg
+  trial.topUps.add (l.order.len, l.endorsements.len)
+  let grown = l.drawSet(trial)
+  if grown.len <= reg.candidates.len: return false
+  reg.topUps = trial.topUps
+  reg.candidates = grown
+  reg.drawnAt = l.now
+  true
+
 proc drawCandidates*(l: Ledger; reg: var Registration): bool =
   ## Draw (or extend) the candidate set at the current height. False, and
   ## no candidates, while the pool after conflicts is below `drawMin`: the
@@ -758,7 +787,8 @@ proc drawCandidates*(l: Ledger; reg: var Registration): bool =
     return false
   if reg.candidates.len == 0: reg.drawnAt = l.now     # the review window opens
   reg.height = height
-  reg.candidates = order[0 ..< min(order.len, l.seats(reg))]
+  reg.candidates = l.drawSet(reg)
+  discard l.topUp(reg)                                # short: today's pool too
   reg.byField = l.routedByField(reg.paper, height, reg.trustAt)
   true
 
@@ -766,8 +796,7 @@ proc verifyDraw*(l: Ledger; reg: Registration): bool =
   ## Recompute the candidate set from the registration's height, seed and
   ## extensions; true if it matches the one recorded.
   if reg.candidates.len == 0: return true
-  let order = l.drawOrder(reg.paper, reg.seed, reg.height, reg.trustAt)
-  reg.candidates == order[0 ..< min(order.len, l.seats(reg))]
+  reg.candidates == l.drawSet(reg)
 
 proc extendDraw*(l: var Ledger; paperId: PaperId) =
   ## Too few candidates took the paper up: widen the set by another `K`
@@ -1506,11 +1535,14 @@ proc commit*(l: var Ledger; reg: var Registration) =
       l.pending.delete i
       break
   reg.reviews.setLen 0
-  # the pool just grew: papers waiting for one may now be drawn
+  # the pool just grew: papers waiting for one may now be drawn, and draws
+  # short of their seats take the next reviewers
   if l.byRule:
     for i in 0 ..< l.pending.len:
       if l.pending[i].candidates.len == 0:
         discard l.drawCandidates(l.pending[i])
+      else:
+        discard l.topUp(l.pending[i])
 
 # -- genesis -------------------------------------------------------------------
 proc newLedger*(initialSupply = 0; identities: seq[string] = @[];

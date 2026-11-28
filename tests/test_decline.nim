@@ -1,7 +1,7 @@
 ## test_decline -- a rejection raises the bar; declines, resubmission,
 ## withdrawal and lookalikes (the text fingerprint).
 ##   nim c -r --path:src tests/test_decline.nim
-import std/[json, sequtils, strutils, tables]
+import std/[algorithm, json, sequtils, strutils, tables]
 import wkbdag, wkbrecords
 
 var fails = 0
@@ -221,6 +221,41 @@ block withdrawal:
   l.submit(fresh)
   l.withdraw(fresh.id, me, signWithdrawal(alice, fresh.id))
   check "withdrawn before any review: nothing kept", not l.closed.hasKey(fresh.id)
+
+block smallNetwork:
+  # alice and three who can review: a rejection's three more seats cannot
+  # be filled, so the paper waits; as people join, the draw takes them
+  var l = newLedger(400, @[me, "r1@tox", "r2@tox", "r3@tox"])
+  l.byRule = true
+  l.drawSize = 3
+  l.drawMin = 3
+  l.importPaper("10.1/g", "G", @["elder@tox"])
+  let p = l.paper("K", base)
+  l.submit(p)
+  let first = l.reg(p.id).candidates
+  l.review(p.id, first[0], rvReject)
+  check "the added seats stay empty in a small network", l.reg(p.id).candidates.len == 3 and
+    l.seats(l.reg(p.id)) == 6
+  l.review(p.id, first[1], rvAccept)
+  l.review(p.id, first[2], rvAccept)
+  l.now = l.reg(p.id).reviewDue(l) + daySeconds
+  discard l.declineDue()
+  check "it waits, not declined, for want of people", l.pending.len == 1
+  # three newcomers publish a paper: now they can review
+  for n in ["n1@tox", "n2@tox", "n3@tox"]: l.balances[n] = 20 * coinUnit
+  let q = makePaper("Newcomers", @["n1@tox", "n2@tox", "n3@tox"],
+                    @[Citation(paperId: l.genesisDoi["10.1/g"])])
+  l.submit(q)
+  for who in l.reg(q.id).candidates: l.review(q.id, who, rvAccept)
+  check "the newcomers' paper is accepted", l.commitIfReady(q.id)
+  let grown = l.reg(p.id)
+  check "the draw takes them, after the ones it had", grown.candidates.len == 6 and
+    grown.candidates[0 ..< 3] == first and
+    grown.candidates[3 .. 5].sorted == @["n1@tox", "n2@tox", "n3@tox"]
+  check "and the draw still checks", l.verifyDraw(grown)
+  check "a new window for them", grown.drawnAt == l.now
+  for who in grown.candidates[3 .. 5]: l.review(p.id, who, rvAccept)
+  check "five of six: accepted", l.commitIfReady(p.id)
 
 block records:
   var l = ledger()
