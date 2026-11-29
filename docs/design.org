@@ -317,6 +317,29 @@ own, nor be ignored by the next version.
   they get a new window. Until then the paper waits: unfilled seats count
   as possible acceptances, so it is not declined for want of people.
 
+*** Authors are paid for taking part
+Decided 2026-11-29 (planned, not built). Being listed and being paid are
+separate. Silence past the due date, or the first author's consent for a
+co-author not on Cartouche, still lets a paper go out with that author on
+it, so nobody blocks a paper by not answering. But an author's share of the
+citations the paper earns is paid only if they signed it off themselves,
+with their own key, before it went out.
+- An author who did not sign has their shares held under that paper.
+  Declaring a key later does not release them, nor does signing the paper
+  after it went out. They are released (with everything held since) once
+  the author takes full part in a later paper: signs it off with their own
+  key before it goes out. Gift authorship stops paying; taking part again
+  is the way back in.
+- Held shares never go to the other authors (that would reward making
+  co-authors stay silent).
+- The record shows each author's basis: signed off; listed by consent after
+  the due date; listed as an outside co-author by the first author's
+  consent.
+- Each author states their contribution in the CRediT roles (14 roles, each
+  Lead, Equal or Supporting), in an authorship form at the top of their
+  copy of the round; the roles go beside their name on the published page.
+  They are shown, not weighted into pay (they are self-declared).
+
 *** Coins have decimals
 Balances, fees and pay are integers counted in micro-coins (=coinUnit=,
 one millionth of a coin), shown with decimals: exact arithmetic, so every
