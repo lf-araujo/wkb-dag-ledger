@@ -6,7 +6,7 @@
 ## answers; comparing state roots across archives shows whether they agree.
 ## https:// URLs need the program built with -d:ssl.
 
-import std/[httpclient, json, os, strutils, uri]
+import std/[httpclient, json, os, sequtils, strutils, uri]
 import wkbdag, wkbrecords
 
 type
@@ -113,6 +113,26 @@ proc pullLedger*(archive: string): tuple[ledger: Ledger; height: int; root: stri
     fail(archive & ": log does not replay: " & e.msg)
   result.height = records.len
   result.root = root
+
+type
+  PaperStatusAnswer* = object
+    paperId*, title*, status*: string    ## status: current, under concern, retracted, ...
+    concernUntil*: int64                 ## when others may retract it (0: no open concern)
+    reasons*: seq[string]                ## why the concern was raised
+    answers*: seq[tuple[document, signer: string; at: int64]]  ## the authors' answers
+
+proc paperStatus*(archive: string; doi = ""; dagid = ""): PaperStatusAnswer =
+  ## Where a DAG paper stands now, and its open concern if any (paperId ""
+  ## if the archive does not know it).
+  let q = if doi.len > 0: "doi=" & encodeUrl(doi) else: "dagid=" & encodeUrl(dagid)
+  try:
+    let j = callJson(archive & "/lookup?" & q)
+    result = PaperStatusAnswer(paperId: j["paperId"].getStr, title: j{"title"}.getStr,
+      status: j{"status"}.getStr("current"), concernUntil: j{"concernUntil"}.getBiggestInt(0).int64,
+      reasons: j{"reasons"}.getElems.mapIt(it.getStr))
+    for a in j{"answers"}.getElems:
+      result.answers.add (a{"document"}.getStr, a{"signer"}.getStr, a{"at"}.getBiggestInt(0).int64)
+  except ArchiveError: discard
 
 proc lookupCitation*(archive: string; doi = ""; dagid = ""):
     tuple[paperId: string; reviewed: bool; status, title: string] =

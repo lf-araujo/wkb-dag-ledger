@@ -360,6 +360,16 @@ Decided 2026-11-29. Each person posts their own signed vote
   endorsement list (=Endorsement.hit=), so a draw's =trustAt= fixes them
   and past draws still verify. Trust matters through the genesis trust
   floor: below it nobody is drawn to review.
+- The authors answer a concern (=dag-answer=, an author's signed record
+  pointing at a document on the archives); whoever is about to vote is
+  offered the answer first. =/lookup= gives a paper's status, its open
+  concern's deadline and reasons, and the answers.
+- The network holds the status; nothing else can (a published page is
+  fixed by its hash and signed once). The certificate says so and points
+  to the paper id. Cartouche reminds those involved locally: an author's
+  paper under concern comes back to the top pile with its deadline and
+  Answer the concern…; co-authors' and reviewers' tiles say under concern
+  or retracted.
 
 *** Coins have decimals
 Balances, fees and pay are integers counted in micro-coins (=coinUnit=,

@@ -100,6 +100,26 @@ block resolved:
   try: discard l.vote(others[4], skRetracts, p.id) except LedgerError as e: refused = e.msg
   check "and nobody votes to retract without one", "under concern" in refused
 
+block answered:
+  var l = ledger()
+  let p = l.publish("Answered", alice)
+  let doc = repeat("ab", 32)                 # a stored document's address
+  var refused = ""
+  try: l.recordConcernAnswer(alice.signConcernAnswer(p.id, doc)) except LedgerError as e: refused = e.msg
+  check "no answer without a concern", "not under concern" in refused
+  for i in 0 ..< 3: discard l.vote(others[i], skConcern, p.id, "reason " & $i)
+  refused = ""
+  try: l.recordConcernAnswer(others[0].signConcernAnswer(p.id, doc)) except LedgerError as e: refused = e.msg
+  check "only its authors answer", "only its authors" in refused
+  l.recordConcernAnswer(alice.signConcernAnswer(p.id, doc))
+  let c = l.concernOf(p.id)
+  check "the concern shows its deadline, its reasons and the answer",
+    c.until == l.concernSince[p.id] + concernDays * daySeconds and
+    c.reasons == @["reason 0", "reason 1", "reason 2"] and
+    c.answers.len == 1 and c.answers[0].address == doc and c.answers[0].signer == alice.keyId
+  check "an answer's record keeps its signature",
+    answerRecord(alice.signConcernAnswer(p.id, doc))["document"].getStr == doc
+
 block records:
   let v = others[0].signStatusVote(skConcern, "PAPER", "a reason")
   let j = statusVoteRecord(v)

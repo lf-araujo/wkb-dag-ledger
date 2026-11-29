@@ -35,10 +35,11 @@ const
   rkPreprint* = "dag-preprint"
   rkResubmission* = "dag-resubmission"
   rkStatus* = "dag-status"             ## one person's vote: concern, resolves, retracts
+  rkAnswer* = "dag-answer"             ## an author's answer to a concern
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff, rkConsent,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
                   rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint,
-                  rkResubmission, rkStatus]
+                  rkResubmission, rkStatus, rkAnswer]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -121,6 +122,10 @@ proc reviewRecord*(r: Review): JsonNode =
 
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
+
+proc answerRecord*(a: ConcernAnswer): JsonNode =
+  %*{"t": rkAnswer, "paperId": a.paperId, "document": a.address, "signer": a.signer,
+     "signature": a.signature}
 
 proc statusVoteRecord*(v: StatusVote): JsonNode =
   %*{"t": rkStatus, "kind": $v.kind, "paperId": v.target, "reason": v.reason,
@@ -336,6 +341,11 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                        voter: j.str("voter"), signature: j.str("signature"))
     let what = l.recordStatusVote(v)
     "vote " & $kind & " on " & v.target & (if what.len > 0: ": " & what else: "")
+  of rkAnswer:
+    let a = ConcernAnswer(paperId: j.str("paperId"), address: j.str("document"),
+                          signer: j.str("signer"), signature: j.str("signature"))
+    l.recordConcernAnswer(a)
+    "answer to the concern on " & a.paperId
   of rkResubmission:
     if j{"paper"}.isNil: raise newException(LedgerError, "record lacks 'paper'")
     let r = Resubmission(old: j.str("old"), paper: paperOf(j["paper"]),

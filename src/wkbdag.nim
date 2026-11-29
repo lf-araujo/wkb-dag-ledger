@@ -260,6 +260,15 @@ type
 
   LedgerError* = object of CatchableError
 
+  ConcernAnswer* = object
+    ## An author's answer to a concern about their paper: a document on the
+    ## archives (its address), signed. Shown to whoever is about to vote.
+    paperId*: PaperId
+    address*: string
+    signer*: string             ## key id, an author's
+    signature*: string
+    at*: int64
+
   StatusVote* = object
     ## One person's signed vote on a committed paper's status: `skConcern`
     ## and `skResolves` by staked non-authors, `skRetracts` by its authors
@@ -329,6 +338,7 @@ type
     closed*: Table[PaperId, Closed]      ## declined, or withdrawn after reviews
     statusVotes*: seq[StatusVote]        ## votes for concern, retraction, resolution
     concernSince*: Table[PaperId, int64] ## papers under concern: since when
+    answers*: Table[PaperId, seq[ConcernAnswer]]  ## the authors' answers to a concern
     acceptedBy*: Table[PaperId, seq[string]]  ## committed paper -> the reviewers who
                                          ## accepted its final version (key or link tag)
 
@@ -2055,6 +2065,45 @@ proc recordStatusVote*(l: var Ledger; v: StatusVote): string =
   v.at = l.now
   l.statusVotes.add v
   l.settleStatus(v.target)
+
+proc concernAnswerText*(a: ConcernAnswer): string =
+  "wkb-dag concern answer\npaper " & a.paperId & "\ndocument " & a.address & "\nsigner " & a.signer
+
+proc signConcernAnswer*(id: Identity; paperId: PaperId; address: string): ConcernAnswer =
+  result = ConcernAnswer(paperId: paperId, address: address, signer: id.keyId)
+  result.signature = id.sign(result.concernAnswerText)
+
+proc recordConcernAnswer*(l: var Ledger; a: ConcernAnswer) =
+  ## An author answers the concern their paper is under (signed by their
+  ## declared, unrevoked key; the document on the archives by its address).
+  var a = a
+  if not l.papers.hasKey(a.paperId): raise newException(LedgerError, "not a paper on the DAG: " & a.paperId)
+  if not l.concernSince.hasKey(a.paperId):
+    raise newException(LedgerError, "the paper is not under concern")
+  if a.signer notin l.papers[a.paperId].authors:
+    raise newException(LedgerError, "only its authors answer a concern")
+  if not verify(a.signer, a.concernAnswerText, a.signature):
+    raise newException(LedgerError, "answer signature does not verify")
+  if l.isRevoked(a.signer): raise newException(LedgerError, "answer by a revoked key")
+  if l.requireSignatures and not l.declarations.hasKey(a.signer):
+    raise newException(LedgerError, "the author's key is not declared")
+  if a.address.len != 64 or not a.address.allCharsInSet(HexDigits):
+    raise newException(LedgerError, "the answer is not a stored document")
+  a.at = l.now
+  l.answers.mgetOrPut(a.paperId, @[]).add a
+
+proc concernOf*(l: Ledger; id: PaperId): tuple[until: int64; reasons: seq[string];
+                                              answers: seq[ConcernAnswer]] =
+  ## The open concern on a paper: when others may retract it (0: no concern),
+  ## the reasons its voters gave, and the authors' answers since it opened.
+  let since = l.concernSince.getOrDefault(id, -1)
+  if since < 0: return
+  result.until = since + concernDays * daySeconds
+  for v in l.statusVotes:
+    if v.target == id and v.kind == skConcern and v.reason.len > 0 and v.reason notin result.reasons:
+      result.reasons.add v.reason
+  for a in l.answers.getOrDefault(id):
+    if a.at >= since: result.answers.add a
 
 proc settleDue*(l: var Ledger): seq[PaperId] =
   ## Retractions whose waiting time has passed (no record of their own).

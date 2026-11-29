@@ -6,7 +6,7 @@
 ## and `root` are whatever the caller counts as its position (an archive's
 ## log, a node's final records).
 
-import std/[json, strutils, tables]
+import std/[json, sequtils, strutils, tables]
 import wkbdag, wkbrecords
 
 proc stateJson*(l: Ledger; height: int; root: string): JsonNode =
@@ -88,8 +88,11 @@ proc lookupJson*(l: Ledger; doi, dagid: string): JsonNode =
       for c in p.citations:
         if c.doi == doi and l.isCommitted(c.paperId): pid = c.paperId
   if pid.len == 0: return nil
+  let c = l.concernOf(pid)
   %*{"paperId": pid, "doi": doi, "reviewed": not l.papers[pid].imported,
-     "status": $l.status(pid), "title": l.papers[pid].title}
+     "status": $l.status(pid), "title": l.papers[pid].title,
+     "concernUntil": c.until, "reasons": c.reasons,
+     "answers": c.answers.mapIt(%*{"document": it.address, "signer": it.signer, "at": it.at})}
 
 proc claimableJson*(l: Ledger; tag: string): JsonNode =
   ## Published papers holding pay for a reviewer pseudonym.
