@@ -34,10 +34,11 @@ const
   rkStand* = "dag-stand"
   rkPreprint* = "dag-preprint"
   rkResubmission* = "dag-resubmission"
+  rkStatus* = "dag-status"             ## one person's vote: concern, resolves, retracts
   recordKinds* = [rkGenesis, rkDeclaration, rkImport, rkFaucet, rkSignoff, rkConsent,
                   rkPaper, rkReview, rkExtend, rkRevocation, rkRevision, rkHistory,
                   rkEndorsement, rkClaim, rkWithdraw, rkTransfer, rkStand, rkPreprint,
-                  rkResubmission]
+                  rkResubmission, rkStatus]
 
 # -- hashes --------------------------------------------------------------------
 
@@ -120,6 +121,10 @@ proc reviewRecord*(r: Review): JsonNode =
 
 proc extendRecord*(paperId: PaperId): JsonNode =
   %*{"t": rkExtend, "paperId": paperId}
+
+proc statusVoteRecord*(v: StatusVote): JsonNode =
+  %*{"t": rkStatus, "kind": $v.kind, "paperId": v.target, "reason": v.reason,
+     "voter": v.voter, "signature": v.signature}
 
 proc resubmissionRecord*(r: Resubmission): JsonNode =
   %*{"t": rkResubmission, "old": r.old, "paper": paperRecord(r.paper),
@@ -256,6 +261,7 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
     if at < l.now: raise newException(LedgerError, "record time goes backwards")
     l.now = at
     discard l.declineDue()            # review windows that closed meanwhile
+    discard l.settleDue()             # retractions whose wait is over
   case kind
   of rkGenesis:
     var g = newLedger(j{"supply"}.getInt, j.strs("founders"),
@@ -323,6 +329,13 @@ proc applyRecord*(l: var Ledger; j: JsonNode; first: bool): string =
                      signature: j.str("signature"))
     l.revise(r)
     "revised " & r.old & " -> " & r.paper.id
+  of rkStatus:
+    let kind = try: parseEnum[StatusKind](j.str("kind"))
+               except ValueError: raise newException(LedgerError, "unknown status kind")
+    let v = StatusVote(kind: kind, target: j.str("paperId"), reason: j{"reason"}.getStr,
+                       voter: j.str("voter"), signature: j.str("signature"))
+    let what = l.recordStatusVote(v)
+    "vote " & $kind & " on " & v.target & (if what.len > 0: ": " & what else: "")
   of rkResubmission:
     if j{"paper"}.isNil: raise newException(LedgerError, "record lacks 'paper'")
     let r = Resubmission(old: j.str("old"), paper: paperOf(j["paper"]),

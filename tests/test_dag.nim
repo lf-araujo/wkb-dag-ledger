@@ -292,8 +292,12 @@ block:
     check "one non-author cannot retract", false
   except LedgerError:
     check "one non-author cannot retract", true
-  discard l.retract(v2.id, @["bob@tox", "carol@tox", "dave@tox"], "misconduct")
-  check "quorum retracts", l.status(v2.id) == psRetracted
+  var three = false
+  try: discard l.retract(v2.id, @["bob@tox", "carol@tox", "dave@tox"], "misconduct")
+  except LedgerError: three = true
+  check "three non-authors no longer retract (five, after a concern: test_status)", three
+  discard l.retract(v2.id, @["alice@tox"], "an error in the analysis")
+  check "its author retracts it", l.status(v2.id) == psRetracted
 
 # -- faucet: new author bootstrap ----------------------------------------------
 block:

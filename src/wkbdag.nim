@@ -61,6 +61,11 @@ const
   defaultFieldMin* = 3 * defaultDrawSize ## FIELD_MIN: a field's own pool, after
                                          ## conflicts, needed to draw from it alone
   trustUnit* = 1_000_000_000_000_000'i64 ## all the trust there is (IDEBT's 1.0)
+  retractVoters* = 5                     ## staked non-authors whose votes retract a paper
+  concernDays* = 60                      ## ... after it was under concern this long
+  authorHitShift* = 1                    ## a misconduct retraction halves its authors'
+                                         ## trust (each time, for good) ...
+  reviewerHitKeep* = 80                  ## ... and keeps 80% of its accepting reviewers'
   trustSelfShare* = 10                   ## % an expanded path keeps (SELF_SHARE)
   trustMaxDepth* = 10                    ## MAX_DEPTH
   trustMinRatio* = 100_000'i64           ## MIN_RATIO (1e-10 of trustUnit)
@@ -217,6 +222,11 @@ type
     issued*: string             ## ISO date
     withdraw*: bool
     signature*: string
+    hit*: int                   ## 0: an endorsement. Else a trust hit the ledger
+                                ## itself enters (no endorser) when a paper is
+                                ## retracted by others: 1 its author, 2 a reviewer
+                                ## who accepted it. In this list so a draw's
+                                ## `trustAt` fixes them too.
 
   Revision* = object
     ## The authors' answer to a send-back: a new version of a pending paper,
@@ -249,6 +259,18 @@ type
     psRetracted = "retracted"
 
   LedgerError* = object of CatchableError
+
+  StatusVote* = object
+    ## One person's signed vote on a committed paper's status: `skConcern`
+    ## and `skResolves` by staked non-authors, `skRetracts` by its authors
+    ## (all of them retract it) or by staked non-authors (five of them, on a
+    ## paper under concern for `concernDays`). The ledger counts the votes.
+    kind*: StatusKind
+    target*: PaperId
+    reason*: string
+    voter*: string              ## key id
+    signature*: string          ## by voter, over `statusVoteText`
+    at*: int64                  ## when recorded (the ledger's time)
 
   Ledger* = object
     papers*: Table[PaperId, Paper]        ## committed papers (the DAG)
@@ -305,6 +327,10 @@ type
     trustFloor*: int64                   ## least IDEBT trust to be drawn (in
                                          ## trustUnit parts; 0: no floor)
     closed*: Table[PaperId, Closed]      ## declined, or withdrawn after reviews
+    statusVotes*: seq[StatusVote]        ## votes for concern, retraction, resolution
+    concernSince*: Table[PaperId, int64] ## papers under concern: since when
+    acceptedBy*: Table[PaperId, seq[string]]  ## committed paper -> the reviewers who
+                                         ## accepted its final version (key or link tag)
 
 proc formatCoins*(units: int): string =
   ## Micro-coins as coins with decimals, trailing zeros dropped: "10",
@@ -598,8 +624,11 @@ proc trustScores*(l: Ledger; upTo = -1): Table[string, int64] =
   # the endorsements in force: the latest word of each endorser on each key
   var edges: Table[string, seq[string]]
   var state: Table[(string, string), bool]
+  var authorHits, reviewerHits: CountTable[string]
   for i in 0 ..< n:
     let e = l.endorsements[i]
+    if e.hit == 1: authorHits.inc e.endorsed; continue
+    if e.hit == 2: reviewerHits.inc e.endorsed; continue
     state[(e.endorser, e.endorsed)] = not e.withdraw
   for (pair, active) in state.pairs:
     if active and not l.isRevoked(pair[0]) and not l.isRevoked(pair[1]):
@@ -621,7 +650,11 @@ proc trustScores*(l: Ledger; upTo = -1): Table[string, int64] =
     let perAgent = budget div agents.len
     for _, keys in agents:
       for k in keys:
-        res.add Path(chain: parent.chain & k, ratio: perAgent div keys.len)
+        # a key hit by a retraction gets less, and so passes on less; the
+        # rest is gone (the total only shrinks)
+        var ratio = (perAgent div keys.len) shr min(62, authorHitShift * authorHits[k])
+        for _ in 1 .. reviewerHits[k]: ratio = ratio div 100 * reviewerHitKeep
+        res.add Path(chain: parent.chain & k, ratio: ratio)
   # the setting node: expanded once into the seeds
   let root = Path(chain: @[], ratio: trustUnit)
   var seeds = l.founders
@@ -1478,6 +1511,10 @@ proc commit*(l: var Ledger; reg: var Registration) =
     for e, pid in edges:
       let share = perPaper[e]
       let cited = l.papers[pid]
+      if l.edges.anyIt(it.target == pid and it.kind == skRetracts):
+        # a retracted paper earns nothing more: its share goes to the treasury
+        l.balances[treasuryId] = l.balances.getOrDefault(treasuryId, 0) + share
+        continue
       let shares = authorShares(cited.authors.len, share)
       var paid = 0
       for x in shares: paid += x
@@ -1531,6 +1568,10 @@ proc commit*(l: var Ledger; reg: var Registration) =
       l.balances[commonPoolId] = l.balances.getOrDefault(commonPoolId, 0) + reviewPortion - paid
   l.seeds[p.id] = reg.seed
   l.committedAt[p.id] = l.now
+  var accepted: seq[string]
+  for r in reg.reviews:
+    if r.verdict == rvAccept and r.reviewerId notin accepted: accepted.add r.reviewerId
+  l.acceptedBy[p.id] = accepted
   l.papers[p.id] = p
   l.order.add p.id
   for i in 0 ..< l.pending.len:
@@ -1808,13 +1849,29 @@ proc signedTransfer*(l: var Ledger; fromId, toId: string; amount, seq: int;
   l.transfer(fromId, toId, amount)
   l.transferSeq[fromId] = seq
 
-proc quorum(l: Ledger; target: Paper; issuers: seq[string]): bool =
-  ## At least `minReviewers` distinct staked identities, none an author.
+proc quorum(l: Ledger; target: Paper; issuers: seq[string]; needed = minReviewers): bool =
+  ## At least `needed` distinct staked identities, none an author.
   var seen: seq[string]
   for i in issuers:
     if i notin seen and i notin target.authors and l.hasStake(i):
       seen.add i
-  seen.len >= minReviewers
+  seen.len >= needed
+
+proc hitTrust(l: var Ledger; target: PaperId) =
+  ## A paper retracted by others: a trust hit for each of its authors (every
+  ## key declared for an author listed by ORCID iD) and for each reviewer
+  ## who accepted it and whose key is known (an anonymous reviewer, once
+  ## they claimed their pay).
+  let p = l.papers[target]
+  var authors, reviewers: seq[string]
+  for a in p.authors:
+    for k in (if a.isKeyId: @[a] else: l.keysOf(a)):
+      if k notin authors: authors.add k
+  for r in l.acceptedBy.getOrDefault(target):
+    let k = if r.startsWith("link:"): l.revealed.getOrDefault(target & "|" & r) else: r
+    if k.len > 0 and k notin reviewers and k notin authors: reviewers.add k
+  for k in authors: l.endorsements.add Endorsement(endorsed: k, hit: 1)
+  for k in reviewers: l.endorsements.add Endorsement(endorsed: k, hit: 2)
 
 proc allAuthors(target: Paper; issuers: seq[string]): bool =
   issuers.len > 0 and issuers.allIt(it in target.authors)
@@ -1832,13 +1889,22 @@ proc addStatusEdge*(l: var Ledger; e: StatusEdge) =
   if e.issuers.len == 0:
     raise newException(LedgerError, "status edge without issuers")
   let target = l.papers[e.target]
+  let byAuthors = allAuthors(target, e.issuers)
   let ok = case e.kind
-    of skRetracts: allAuthors(target, e.issuers) or l.quorum(target, e.issuers)
-    of skSupersedes, skCorrects: allAuthors(target, e.issuers)
+    of skRetracts:
+      byAuthors or (l.quorum(target, e.issuers, retractVoters) and
+                    l.concernSince.hasKey(e.target) and
+                    l.now >= l.concernSince[e.target] + concernDays * daySeconds)
+    of skSupersedes, skCorrects: byAuthors
     of skConcern, skResolves: l.quorum(target, e.issuers)
   if not ok:
     raise newException(LedgerError, "not allowed to issue '" & $e.kind &
-      "' on " & e.target[0 ..< min(8, e.target.len)])
+      "' on " & e.target[0 ..< min(8, e.target.len)] &
+      (if e.kind == skRetracts and not byAuthors:
+         " (by others: " & $retractVoters & " staked non-authors, on a paper under concern for " &
+         $concernDays & " days)" else: ""))
+  if e.kind == skRetracts and l.edges.anyIt(it.target == e.target and it.kind == skRetracts):
+    raise newException(LedgerError, "already retracted")
   if e.kind == skSupersedes:
     if not l.papers.hasKey(e.replacement):
       raise newException(LedgerError, "replacement is not committed: " & e.replacement)
@@ -1853,6 +1919,14 @@ proc addStatusEdge*(l: var Ledger; e: StatusEdge) =
     if open == 0:
       raise newException(LedgerError, "no open concern to resolve")
   l.edges.add e
+  case e.kind
+  of skConcern:
+    if not l.concernSince.hasKey(e.target): l.concernSince[e.target] = l.now
+  of skResolves: l.concernSince.del e.target
+  of skRetracts:
+    l.concernSince.del e.target
+    if not byAuthors: l.hitTrust(e.target)      # misconduct: authors and reviewers
+  else: discard
 
 proc statusEdges*(l: Ledger; id: PaperId): seq[StatusEdge] =
   ## The edges on one paper, in issue order.
@@ -1901,6 +1975,91 @@ proc retract*(l: var Ledger; retractedId: PaperId; issuers: seq[string];
   result = StatusEdge(kind: skRetracts, target: retractedId, issuers: issuers,
                       reason: reason)
   l.addStatusEdge(result)
+
+# -- status by vote: each person signs their own --------------------------------
+
+proc statusVoteText*(v: StatusVote): string =
+  "wkb-dag status vote\nkind " & $v.kind & "\npaper " & v.target & "\nreason " & v.reason &
+    "\nvoter " & v.voter
+
+proc signStatusVote*(id: Identity; kind: StatusKind; target: PaperId; reason = ""): StatusVote =
+  result = StatusVote(kind: kind, target: target, reason: reason, voter: id.keyId)
+  result.signature = id.sign(result.statusVoteText)
+
+proc votersOf(l: Ledger; p: Paper; kind: StatusKind; after: int64; authors: bool): seq[string] =
+  ## Who voted `kind` on `p` from `after` on: its authors, or the others.
+  for v in l.statusVotes:
+    if v.target != p.id or v.kind != kind or v.at < after: continue
+    if (v.voter in p.authors) == authors and v.voter notin result: result.add v.voter
+
+proc settleStatus*(l: var Ledger; target: PaperId): string =
+  ## Turn the votes on `target` into what they decide, when they are enough:
+  ## a concern (`minReviewers` staked non-authors), its resolution (as many,
+  ## voting after it opened), a retraction by its authors (every author with
+  ## a key), or by others (`retractVoters` staked non-authors voting after
+  ## the concern opened, once it has been open `concernDays`). Returns what
+  ## happened ("" nothing).
+  if not l.papers.hasKey(target): return ""
+  let p = l.papers[target]
+  if l.edges.anyIt(it.target == target and it.kind == skRetracts): return ""
+  let since = l.concernSince.getOrDefault(target, -1)
+  var lastResolve = -1'i64                    # votes before a resolution are spent
+  for v in l.statusVotes:
+    if v.target == target and v.kind == skResolves and since < 0: lastResolve = max(lastResolve, v.at)
+  # by its authors: all of those who hold a key
+  let keyed = p.authors.filterIt(it.isKeyId)
+  let mine = l.votersOf(p, skRetracts, 0, authors = true)
+  if keyed.len > 0 and keyed.allIt(it in mine):
+    l.addStatusEdge(StatusEdge(kind: skRetracts, target: target, issuers: keyed,
+                               reason: "retracted by its authors"))
+    return "retracted by its authors"
+  if since < 0:
+    let c = l.votersOf(p, skConcern, lastResolve + 1, authors = false)
+    if l.quorum(p, c):
+      l.addStatusEdge(StatusEdge(kind: skConcern, target: target, issuers: c))
+      return "under concern"
+    return ""
+  let fix = l.votersOf(p, skResolves, since, authors = false)
+  if l.quorum(p, fix):
+    l.addStatusEdge(StatusEdge(kind: skResolves, target: target, issuers: fix))
+    return "concern resolved"
+  let others = l.votersOf(p, skRetracts, since, authors = false)
+  if l.quorum(p, others, retractVoters) and l.now >= since + concernDays * daySeconds:
+    l.addStatusEdge(StatusEdge(kind: skRetracts, target: target, issuers: others,
+                               reason: "retracted by " & $others.len & " reviewers after a concern"))
+    return "retracted by others"
+  ""
+
+proc recordStatusVote*(l: var Ledger; v: StatusVote): string =
+  ## Record a vote (signed by a declared, unrevoked key, on a committed
+  ## paper; once per voter, kind and concern) and settle what it decides.
+  var v = v
+  if not l.papers.hasKey(v.target): raise newException(LedgerError, "not a paper on the DAG: " & v.target)
+  if v.kind notin {skConcern, skResolves, skRetracts}:
+    raise newException(LedgerError, "votes are for concern, resolves or retracts")
+  if not verify(v.voter, v.statusVoteText, v.signature):
+    raise newException(LedgerError, "status vote signature does not verify")
+  if l.isRevoked(v.voter): raise newException(LedgerError, "vote by a revoked key")
+  if l.requireSignatures and not l.declarations.hasKey(v.voter):
+    raise newException(LedgerError, "the voter's key is not declared")
+  let p = l.papers[v.target]
+  let author = v.voter in p.authors
+  if v.kind != skRetracts and author:
+    raise newException(LedgerError, "an author cannot vote a concern on their own paper")
+  if not author and not l.hasStake(v.voter):
+    raise newException(LedgerError, "only reviewers (founders and authors of accepted papers) vote")
+  if l.edges.anyIt(it.target == v.target and it.kind == skRetracts):
+    raise newException(LedgerError, "already retracted")
+  if v.kind == skRetracts and not author and not l.concernSince.hasKey(v.target):
+    raise newException(LedgerError, "others vote to retract only a paper under concern")
+  v.at = l.now
+  l.statusVotes.add v
+  l.settleStatus(v.target)
+
+proc settleDue*(l: var Ledger): seq[PaperId] =
+  ## Retractions whose waiting time has passed (no record of their own).
+  for target in l.concernSince.keys.toSeq:
+    if l.settleStatus(target).len > 0: result.add target
 
 # -- BibTeX integration: the citation graph extracts itself --------------------
 proc citationsFromBib*(l: Ledger; bib: BibFile): seq[Citation] =

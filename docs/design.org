@@ -340,6 +340,27 @@ with their own key, before it went out.
   copy of the round; the roles go beside their name on the published page.
   They are shown, not weighted into pay (they are self-declared).
 
+*** Retraction: by vote, and what it costs
+Decided 2026-11-29. Each person posts their own signed vote
+(=dag-status=: concern, resolves, retracts); the ledger counts them.
+- A paper's authors retract it when every author with a key has voted to.
+  An honest correction of the record: it costs nothing but the paper's
+  future earnings.
+- Others start with a concern (three staked non-authors). After it has been
+  open 60 days, five staked non-authors voting to retract retract it; the
+  ledger checks the wait on every record. Three resolve a concern; votes
+  cast before a resolution are spent.
+- A retracted paper earns nothing more: when a later paper cites it, its
+  share goes to the treasury. Nothing earned before is taken back.
+- A retraction by others costs trust, for good: each of its authors' IDEBT
+  trust is halved, and each reviewer who accepted it keeps 80% (an
+  anonymous reviewer only once they claimed their pay, which names them).
+  The cut also shrinks what they pass on through their endorsements, and
+  it is removed, not redistributed. The hits are entered in the
+  endorsement list (=Endorsement.hit=), so a draw's =trustAt= fixes them
+  and past draws still verify. Trust matters through the genesis trust
+  floor: below it nobody is drawn to review.
+
 *** Coins have decimals
 Balances, fees and pay are integers counted in micro-coins (=coinUnit=,
 one millionth of a coin), shown with decimals: exact arithmetic, so every
