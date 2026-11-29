@@ -139,6 +139,8 @@ type
     paperId*: PaperId
     signer*: string           ## key id of the co-author
     signature*: string        ## hex, by signer over `signoffText`
+    roles*: seq[string]       ## their part, CRediT roles as "role:degree"
+                              ## ("formal-analysis:lead"); signed with the rest
 
   ReviewVerdict* = enum rvAccept, rvReject, rvSendBack, rvAbstain
 
@@ -473,11 +475,12 @@ proc recordRevocation*(l: var Ledger; r: Revocation) =
 # -- co-author sign-off --------------------------------------------------------
 proc signoffText*(s: SignOff): string =
   ## The exact bytes a sign-off signs.
-  "wkb-dag signoff\npaper " & s.paperId & "\nsigner " & s.signer
+  result = "wkb-dag signoff\npaper " & s.paperId & "\nsigner " & s.signer
+  if s.roles.len > 0: result.add "\nroles " & s.roles.join(",")
 
-proc signSignoff*(id: Identity; paperId: PaperId): SignOff =
-  ## `id`'s consent to be an author of `paperId`.
-  result = SignOff(paperId: paperId, signer: id.keyId)
+proc signSignoff*(id: Identity; paperId: PaperId; roles: seq[string] = @[]): SignOff =
+  ## `id`'s consent to be an author of `paperId`, with their part in it.
+  result = SignOff(paperId: paperId, signer: id.keyId, roles: roles)
   result.signature = id.sign(result.signoffText)
 
 proc recordSignoff*(l: var Ledger; s: SignOff) =

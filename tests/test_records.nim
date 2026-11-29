@@ -165,6 +165,22 @@ block:
   var u = replay(@[unsigned, declarationRecord(a.declare("2026-11-26"))])
   check "unsigned-off preprint refused", u.refused(preprintRecord(pre))
 
+# -- a sign-off carries the signer's roles, signed ---------------------------------
+block:
+  let who = newIdentity("0000-0002-1825-0097")
+  let s = who.signSignoff("PAPER", @["conceptualization:lead", "formal-analysis:equal"])
+  check "a sign-off with roles verifies", verify(s.signer, s.signoffText, s.signature)
+  let back = signoffOf(signoffRecord(s))
+  check "and its record keeps them", back.roles == s.roles and
+    verify(back.signer, back.signoffText, back.signature)
+  var forged = back
+  forged.roles = @["conceptualization:lead", "supervision:lead"]
+  check "roles changed afterwards do not verify", not verify(forged.signer, forged.signoffText, forged.signature)
+  let plain = who.signSignoff("PAPER")
+  check "a sign-off without roles signs as before",
+    plain.signoffText == "wkb-dag signoff\npaper PAPER\nsigner " & who.keyId and
+    not signoffRecord(plain).hasKey("roles")
+
 if fails > 0:
   echo $fails, " FAILURES"
   quit 1

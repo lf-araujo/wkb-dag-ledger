@@ -8,7 +8,7 @@
 ## pending registration, and the sign-offs and consents of each paper. Two
 ## ledgers with the same state have the same root, wherever they were built.
 
-import std/[algorithm, json, tables]
+import std/[algorithm, json, strutils, tables]
 import wkbdag, wkbrecords
 
 type
@@ -50,7 +50,8 @@ proc stateLeaves*(l: Ledger): seq[Leaf] =
       "final": c.final, "resubmitted": c.resubmitted, "seed": c.seed}))
   for id, list in l.signoffs:
     var who: seq[string]
-    for s in list: who.add s.signer
+    for s in list:
+      who.add(if s.roles.len > 0: s.signer & " " & s.roles.join(",") else: s.signer)
     who.sort
     result.add ("signoffs/" & id, $(%who))
   for id, list in l.consents:

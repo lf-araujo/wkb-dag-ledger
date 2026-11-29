@@ -87,8 +87,9 @@ proc faucetClaim*(id: Identity): JsonNode =
   faucetRecord(id.keyId, id.sign(faucetText(id.keyId)))
 
 proc signoffRecord*(s: SignOff): JsonNode =
-  %*{"t": rkSignoff, "paperId": s.paperId, "signer": s.signer,
-     "signature": s.signature}
+  result = %*{"t": rkSignoff, "paperId": s.paperId, "signer": s.signer,
+              "signature": s.signature}
+  if s.roles.len > 0: result["roles"] = %s.roles
 
 proc consentRecord*(c: Consent): JsonNode =
   %*{"t": rkConsent, "paperId": c.paperId, "author": c.author,
@@ -195,7 +196,7 @@ proc revocationOf*(j: JsonNode): Revocation =
 
 proc signoffOf*(j: JsonNode): SignOff =
   SignOff(paperId: j.str("paperId"), signer: j.str("signer"),
-          signature: j.str("signature"))
+          signature: j.str("signature"), roles: j{"roles"}.getElems.mapIt(it.getStr))
 
 proc paperOf*(j: JsonNode): Paper =
   ## The paper a record describes, with its id recomputed from the content:
