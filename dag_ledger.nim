@@ -1165,6 +1165,9 @@ proc extend*(app: var App) =
   # commands for interactive use
   defcommand("dag-submit", "Submit this buffer as a paper to the DAG",
              proc(a: var App) =
+    ## Submit this org file as a paper to the citation ledger: its title,
+    ## authors and [[cite:]] citations. Says which sign-offs are missing,
+    ## if any.
     let (p, err, note) = a.submitBuffer()
     a.msg =
       if err.len > 0: "dag: " & err
@@ -1172,5 +1175,6 @@ proc extend*(app: var App) =
             $p.citations.len & " citations, id=" & p.id[0 ..< 8])
   defcommand("dag-status", "Show the DAG ledger status",
              proc(a: var App) =
+    ## Show how many papers the ledger holds, and how many are pending.
     a.msg = "dag: " & $ledger.papers.len & " papers, " &
             $ledger.pending.len & " pending")
