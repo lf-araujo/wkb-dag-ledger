@@ -21,12 +21,15 @@
 ## This module knows nothing of Tox; peers here are values in memory, and
 ## `syncPair` stands in for what the Tox peer will send.
 
-import std/[algorithm, json, sets, strutils, tables]
+import std/[algorithm, json, sequtils, sets, strutils, tables]
 import wkbdag, wkbidentity, wkbrecords, wkbstate
 
 const
   rkCheckpoint* = "dag-checkpoint"
   rkAttest* = "dag-attest"   ## a witness's result of checking a record against ORCID
+  rkWitnessChange* = "dag-witness-change"  ## one witness key replaced by another
+  absentAfter* = 7 * 86400'i64     ## a witness silent this long while the others checkpoint is absent
+  fallbackAfter* = 30 * 86400'i64  ## no checkpoint counted this long: the funders may replace witnesses
   maxAhead* = 3600'i64        ## an entry's clock may run this far ahead of ours
 
 type
@@ -59,6 +62,8 @@ type
     loose*: Table[string, JsonNode]      ## hash -> anonymous record
     forks*: Table[string, ForkProof]     ## frozen authors, with the proof
     index*: Table[string, (string, int)] ## entry hash -> (author, seq)
+    funders*: seq[string]                ## the genesis funders (the witnesses' fallback)
+    funderQuorum*: int                   ## how many of them must agree (0: one)
 
 # -- entries ------------------------------------------------------------------------
 
@@ -209,6 +214,27 @@ type
     hash*: string             ## entry or loose hash
     at*: int64                ## when it became final: the checkpoint's clock
     checkpoint*: string       ## hash of the checkpoint that made it final
+    witnesses*: seq[string]   ## the witness set that made it final
+
+  WitnessChange* = object
+    ## One witness key replaced by another, once a quorum of the witnesses
+    ## (or, after a long stall, the funders) wrote the same change.
+    outKey*, inKey*: string   ## ledger keys
+    tox*: string              ## the incoming witness's Tox ID
+    reason*: string
+    signers*: seq[string]     ## whose entries made it
+    byFunders*: bool          ## the funders' fallback (no quorum of witnesses for 30 days)
+    checkpoint*: string       ## the old set's last counted checkpoint: the new set counts after it
+    at*: int64                ## that checkpoint's clock (or the funders' entry's)
+
+  FinalView* = object
+    ## The final records, and the witness set they leave.
+    items*: seq[FinalItem]
+    witnesses*: seq[string]   ## the set now (the genesis set, changed in place)
+    changes*: seq[WitnessChange]
+    lastCheckpoint*: string   ## the last checkpoint counted ("" none yet)
+    lastAt*: int64            ## its clock
+    since*: int64             ## when the current set began (0: at genesis)
 
 proc isCheckpoint(e: Entry): bool = e.body{"t"}.getStr == rkCheckpoint
 
@@ -228,12 +254,14 @@ proc latestCheckpoint(p: Peer; witness: string): string =
   for i in countdown(p.head(witness) - 1, 0):
     if p.feeds[witness][i].isCheckpoint: return p.feeds[witness][i].hashOf
 
+proc currentWitnesses*(p: Peer; witnesses: seq[string]; quorum: int): seq[string]
+
 proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string];
-                      at: int64): Entry =
+                      at: int64; quorum = 2): Entry =
   ## A witness records what it holds, in its own feed, citing the other
   ## witnesses' latest checkpoints.
   var cites: seq[string]
-  for w in witnesses:
+  for w in p.currentWitnesses(witnesses, quorum):
     if w != witness.keyId:
       let h = p.latestCheckpoint(w)
       if h.len > 0: cites.add h
@@ -305,94 +333,242 @@ proc referenceDois*(record: JsonNode): seq[string] =
     let doi = r{"doi"}.getStr.toLowerAscii
     if doi.len > 0 and doi notin result: result.add doi
 
+# -- witness changes -----------------------------------------------------------------------
+# The witness set starts as the network's (genesis) and changes one key at a
+# time: each current witness writes the same `dag-witness-change` (out, in,
+# the incoming key's Tox ID) in its own feed; once a quorum of them are final,
+# the old set's checkpoints stop counting after the checkpoint that made the
+# last of them final, and the new set's count from there. The incoming
+# witness made its key itself and sent only the public half. When two of
+# three are gone no quorum can sign: then, once no checkpoint has counted for
+# `fallbackAfter`, the genesis funders' own change (citing the last counted
+# checkpoint) replaces one; a witness still working would have made it final
+# as an ordinary record instead, and then it changes nothing.
+
+proc witnessChangeBody*(outKey, inKey, tox: string; reason = ""): JsonNode =
+  %*{"t": rkWitnessChange, "out": outKey, "in": inKey, "tox": tox, "reason": reason}
+
+proc validChange(body: JsonNode; current: seq[string]): bool =
+  let (o, i) = (body{"out"}.getStr, body{"in"}.getStr)
+  o in current and i notin current and i.startsWith("ed25519:") and i != o and
+    body{"tox"}.getStr.len > 0
+
+proc changeKey(body: JsonNode): string =
+  body{"out"}.getStr & " " & body{"in"}.getStr & " " & body{"tox"}.getStr
+
+proc replaced(current: seq[string]; outKey, inKey: string): seq[string] =
+  for w in current: result.add(if w == outKey: inKey else: w)
+
+proc finalView*(p: Peer; witnesses: seq[string]; quorum: int): FinalView =
+  ## Every final record (feed entries and loose records, checkpoints left
+  ## out), in the ledger's order, and the witness changes along the way.
+  var cps: Table[string, Entry]          # every checkpoint held, for histories
+  for _, es in p.feeds:
+    for e in es:
+      if e.isCheckpoint: cps[e.hashOf] = e
+  var current = witnesses
+  result.witnesses = witnesses
+  var placed, consumed: HashSet[string]  # records placed; checkpoints counted (and before)
+  var clock = 0'i64
+  var votes: Table[string, seq[string]]  # change -> current witnesses that wrote it
+  var voteBody: Table[string, JsonNode]
+  while true:
+    var cur: Table[string, Entry]
+    for w in current:
+      if not p.feeds.hasKey(w): continue
+      for e in p.feeds[w]:
+        if e.isCheckpoint and e.hashOf notin consumed: cur[e.hashOf] = e
+    let order = topo(cur, byHash)
+    var hist: Table[string, HashSet[string]]
+    for e in order: hist[e.hashOf] = p.history(cps, e.hashOf)
+    var switched = false
+    for c in order:
+      # stable: a quorum of the current witnesses have it in some checkpoint's history
+      var ws: HashSet[string]
+      for e in order:
+        if c.hashOf in hist[e.hashOf]: ws.incl e.author
+      if ws.len < quorum: break
+      # per current witness, the highest head and the loose records within c's history
+      var tops: Table[string, Table[string, int]]
+      var looseBy: Table[string, HashSet[string]]
+      for h in hist[c.hashOf]:
+        let cp = cps[h]
+        if cp.author notin current: continue
+        var t = tops.getOrDefault(cp.author)
+        for author, n in cp.body{"heads"}.getFields:
+          t[author] = max(t.getOrDefault(author), n.getInt)
+        tops[cp.author] = t
+        var l = looseBy.getOrDefault(cp.author)
+        for x in cp.body{"loose"}.getElems: l.incl x.getStr
+        looseBy[cp.author] = l
+      clock = max(clock, c.at)
+      # feed entries a quorum covers here, not placed before
+      var batch: Table[string, Entry]
+      for author in p.feeds.keys:
+        var heights: seq[int]
+        for _, t in tops: heights.add t.getOrDefault(author)
+        heights.sort(Descending)
+        let upto = if heights.len >= quorum: min(heights[quorum - 1], p.feeds[author].len) else: 0
+        for i in 0 ..< upto:
+          let h = p.feeds[author][i].hashOf
+          if not p.feeds[author][i].isCheckpoint and h notin placed: batch[h] = p.feeds[author][i]
+      # an entry waits while anything it cites, or the entry before it in its
+      # feed, is not placed yet (it may be covered only at a later checkpoint)
+      proc ready(h: string): bool =
+        ## placed already, in this batch, or a checkpoint (never placed: not a record)
+        if h in placed or batch.hasKey(h): return true
+        if p.index.hasKey(h):
+          let (author, seq) = p.index[h]
+          return p.feeds[author][seq - 1].isCheckpoint
+        false
+      var changed = true
+      while changed:
+        changed = false
+        for h, e in batch:
+          var ok = e.seq == 1 or ready(p.feeds[e.author][e.seq - 2].hashOf)
+          for cited in e.cites:
+            if not ready(cited): ok = false
+          if not ok:
+            batch.del h
+            changed = true
+            break
+      # a paper comes after the witnesses' imports of the works it references
+      # that became final with it (so its citations of them count)
+      var imports: Table[string, seq[string]]
+      for h, e in batch:
+        if e.body{"t"}.getStr == rkImport and e.author in current:
+          imports.mgetOrPut(e.body{"doi"}.getStr.toLowerAscii, @[]).add h
+      var after: Table[string, seq[string]]
+      if imports.len > 0:
+        for h, e in batch:
+          for doi in e.body.referenceDois:
+            for i in imports.getOrDefault(doi): after.mgetOrPut(h, @[]).add i
+      for e in topo(batch, byClock, after):
+        result.items.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
+                                   at: clock, checkpoint: c.hashOf, witnesses: current)
+        placed.incl e.hashOf
+        if e.body{"t"}.getStr == rkWitnessChange and e.author in current and
+           e.body.validChange(current):
+          let k = e.body.changeKey
+          var v = votes.getOrDefault(k)
+          if e.author notin v: v.add e.author
+          votes[k] = v
+          voteBody[k] = e.body
+      # loose records a quorum holds here
+      var loose: seq[string]
+      for h, _ in p.loose:
+        if h in placed: continue
+        var n = 0
+        for _, l in looseBy:
+          if h in l: inc n
+        if n >= quorum: loose.add h
+      loose.sort
+      for h in loose:
+        result.items.add FinalItem(record: p.loose[h], hash: h, at: clock, checkpoint: c.hashOf,
+                                   witnesses: current)
+        placed.incl h
+      for h in hist[c.hashOf]: consumed.incl h
+      result.lastCheckpoint = c.hashOf
+      result.lastAt = c.at
+      # a change a quorum of the current witnesses wrote: the new set counts
+      # from the next checkpoint
+      var keys = votes.keys.toSeq
+      keys.sort
+      for k in keys:
+        if votes[k].len < quorum: continue
+        let b = voteBody[k]
+        result.changes.add WitnessChange(outKey: b{"out"}.getStr, inKey: b{"in"}.getStr,
+          tox: b{"tox"}.getStr, reason: b{"reason"}.getStr, signers: votes[k],
+          checkpoint: c.hashOf, at: c.at)
+        current = current.replaced(b{"out"}.getStr, b{"in"}.getStr)
+        result.since = c.at
+        votes.clear
+        voteBody.clear
+        switched = true
+        break
+      if switched: break
+    if switched: continue
+    # no quorum since the last counted checkpoint: the funders' fallback
+    if result.lastCheckpoint.len == 0 or p.funders.len == 0: break
+    var fv: Table[string, seq[string]]
+    var fe: Table[string, seq[Entry]]
+    for f in p.funders:
+      if not p.feeds.hasKey(f): continue
+      for e in p.feeds[f]:
+        if e.body{"t"}.getStr == rkWitnessChange and e.hashOf notin placed and
+           result.lastCheckpoint in e.cites and e.at >= result.lastAt + fallbackAfter and
+           e.body.validChange(current):
+          let k = e.body.changeKey
+          var v = fv.getOrDefault(k)
+          if f notin v:
+            v.add f
+            fe.mgetOrPut(k, @[]).add e
+          fv[k] = v
+    var keys = fv.keys.toSeq
+    keys.sort
+    var done = false
+    for k in keys:
+      if fv[k].len < max(1, p.funderQuorum): continue
+      var es = fe[k]
+      es.sort(byHash)
+      var at = 0'i64
+      for e in es:
+        at = max(at, e.at)
+        clock = max(clock, e.at)
+        result.items.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
+                                   at: clock, checkpoint: result.lastCheckpoint, witnesses: current)
+        placed.incl e.hashOf
+      let b = es[0].body
+      result.changes.add WitnessChange(outKey: b{"out"}.getStr, inKey: b{"in"}.getStr,
+        tox: b{"tox"}.getStr, reason: b{"reason"}.getStr, signers: fv[k], byFunders: true,
+        checkpoint: result.lastCheckpoint, at: at)
+      current = current.replaced(b{"out"}.getStr, b{"in"}.getStr)
+      result.since = at
+      votes.clear
+      voteBody.clear
+      done = true
+      break
+    if not done: break
+  result.witnesses = current
+
 proc finalItems*(p: Peer; witnesses: seq[string]; quorum: int): seq[FinalItem] =
   ## Every final record (feed entries and loose records, checkpoints left
   ## out), in the ledger's order.
-  let order = p.checkpoints(witnesses)
-  var cps: Table[string, Entry]
-  for e in order: cps[e.hashOf] = e
-  var hist: Table[string, HashSet[string]]
-  for e in order: hist[e.hashOf] = p.history(cps, e.hashOf)
-  # stable: a quorum of witnesses have it in some checkpoint's history
-  proc stable(h: string): bool =
-    var ws: HashSet[string]
-    for e in order:
-      if h in hist[e.hashOf]: ws.incl e.author
-    ws.len >= quorum
-  var placed: HashSet[string]
-  var clock = 0'i64
-  for c in order:
-    if not stable(c.hashOf): break
-    # per witness, the highest head and the loose records within c's history
-    var tops: Table[string, Table[string, int]]
-    var looseBy: Table[string, HashSet[string]]
-    for h in hist[c.hashOf]:
-      let cp = cps[h]
-      var t = tops.getOrDefault(cp.author)
-      for author, n in cp.body{"heads"}.getFields:
-        t[author] = max(t.getOrDefault(author), n.getInt)
-      tops[cp.author] = t
-      var l = looseBy.getOrDefault(cp.author)
-      for x in cp.body{"loose"}.getElems: l.incl x.getStr
-      looseBy[cp.author] = l
-    clock = max(clock, c.at)
-    # feed entries a quorum covers here, not placed before
-    var batch: Table[string, Entry]
-    for author in p.feeds.keys:
-      var heights: seq[int]
-      for _, t in tops: heights.add t.getOrDefault(author)
-      heights.sort(Descending)
-      let upto = if heights.len >= quorum: min(heights[quorum - 1], p.feeds[author].len) else: 0
-      for i in 0 ..< upto:
-        let h = p.feeds[author][i].hashOf
-        if not p.feeds[author][i].isCheckpoint and h notin placed: batch[h] = p.feeds[author][i]
-    # an entry waits while anything it cites, or the entry before it in its
-    # feed, is not placed yet (it may be covered only at a later checkpoint)
-    proc ready(h: string): bool =
-      ## placed already, in this batch, or a checkpoint (never placed: not a record)
-      if h in placed or batch.hasKey(h): return true
-      if p.index.hasKey(h):
-        let (author, seq) = p.index[h]
-        return p.feeds[author][seq - 1].isCheckpoint
-      false
-    var changed = true
-    while changed:
-      changed = false
-      for h, e in batch:
-        var ok = e.seq == 1 or ready(p.feeds[e.author][e.seq - 2].hashOf)
-        for cited in e.cites:
-          if not ready(cited): ok = false
-        if not ok:
-          batch.del h
-          changed = true
-          break
-    # a paper comes after the witnesses' imports of the works it references
-    # that became final with it (so its citations of them count)
-    var imports: Table[string, seq[string]]
-    for h, e in batch:
-      if e.body{"t"}.getStr == rkImport and e.author in witnesses:
-        imports.mgetOrPut(e.body{"doi"}.getStr.toLowerAscii, @[]).add h
-    var after: Table[string, seq[string]]
-    if imports.len > 0:
-      for h, e in batch:
-        for doi in e.body.referenceDois:
-          for i in imports.getOrDefault(doi): after.mgetOrPut(h, @[]).add i
-    for e in topo(batch, byClock, after):
-      result.add FinalItem(record: e.body, author: e.author, hash: e.hashOf,
-                           at: clock, checkpoint: c.hashOf)
-      placed.incl e.hashOf
-    # loose records a quorum holds here
-    var loose: seq[string]
-    for h, _ in p.loose:
-      if h in placed: continue
-      var n = 0
-      for _, l in looseBy:
-        if h in l: inc n
-      if n >= quorum: loose.add h
-    loose.sort
-    for h in loose:
-      result.add FinalItem(record: p.loose[h], hash: h, at: clock, checkpoint: c.hashOf)
-      placed.incl h
+  p.finalView(witnesses, quorum).items
+
+proc currentWitnesses*(p: Peer; witnesses: seq[string]; quorum: int): seq[string] =
+  ## The witness set now: the network's, with every final change applied.
+  p.finalView(witnesses, quorum).witnesses
+
+proc latestCheckpointAt(p: Peer; witness: string): int64 =
+  if not p.feeds.hasKey(witness): return 0
+  for i in countdown(p.feeds[witness].len - 1, 0):
+    if p.feeds[witness][i].isCheckpoint: return p.feeds[witness][i].at
+
+proc absentWitnesses*(p: Peer; view: FinalView): seq[string] =
+  ## Current witnesses silent for `absentAfter` while the others went on
+  ## checkpointing (on a quiet network nobody checkpoints, so nobody is
+  ## absent). Only shown: a witness is replaced by a change, never by this.
+  for w in view.witnesses:
+    var first, latest = 0'i64              # the others' checkpoints
+    for o in view.witnesses:
+      if o == w or not p.feeds.hasKey(o): continue
+      for e in p.feeds[o]:
+        if not e.isCheckpoint: continue
+        if first == 0 or e.at < first: first = e.at
+        latest = max(latest, e.at)
+    let base = max(max(p.latestCheckpointAt(w), view.since), first)
+    if latest > 0 and latest - base >= absentAfter: result.add w
+
+proc funderWitnessChange*(p: var Peer; funder: Identity; witnesses: seq[string]; quorum: int;
+                          outKey, inKey, tox: string; at: int64; reason = ""): Entry =
+  ## The funders' fallback: a change citing the last counted checkpoint. It
+  ## takes effect only if no checkpoint has counted since, for `fallbackAfter`.
+  let view = p.finalView(witnesses, quorum)
+  if view.lastCheckpoint.len == 0:
+    raise newException(ValueError, "no checkpoint has counted yet")
+  if outKey notin view.witnesses: raise newException(ValueError, outKey & " is not a current witness")
+  p.write(funder, witnessChangeBody(outKey, inKey, tox, reason), at, @[view.lastCheckpoint])
 
 proc isFinal*(p: Peer; author: string; seq: int; witnesses: seq[string]; quorum: int): bool =
   if seq < 1 or seq > p.head(author): return false
@@ -451,8 +627,11 @@ proc replayFinalLog*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[st
   var queue: seq[FinalItem]
   for it0 in items:
     queue.setLen 0
+    # the witness set that made it final (changes move it along the order)
+    let ws = if it0.witnesses.len > 0: it0.witnesses else: witnesses
+    if it0.record{"t"}.getStr == rkWitnessChange: continue   # the feeds' concern, not the ledger's
     if it0.record{"t"}.getStr == rkAttest:
-      if it0.author in witnesses:
+      if it0.author in ws:
         let target = it0.record{"entry"}.getStr
         var t = if it0.record{"ok"}.getBool: yes.getOrDefault(target) else: no.getOrDefault(target)
         if it0.author notin t: t.add it0.author
@@ -481,7 +660,8 @@ proc replayFinalLog*(genesis: JsonNode; items: seq[FinalItem]; witnesses: seq[st
       let why =
         if it.author.len == 0 and it.record{"t"}.getStr != rkReview:
           "only an anonymous review travels outside a feed"
-        elif it.record{"t"}.getStr == rkImport and it.author notin witnesses:
+        elif it.record{"t"}.getStr == rkImport and it.author notin
+            (if it.witnesses.len > 0: it.witnesses else: witnesses):
           "works are imported by the witnesses (an import names who is paid for citations)"
         elif payer.len > 0 and payer != treasuryId and payer != it.author:
           "spends coins of " & payer & " from another key's feed"
@@ -528,13 +708,14 @@ proc writeCheckpoint*(p: var Peer; witness: Identity; witnesses: seq[string]; at
   ## It also confirms the roots in the other witnesses' latest checkpoints
   ## that it computes alike, so roots taken at different moments still
   ## reach a quorum.
-  let items = p.finalItems(witnesses, quorum)
+  let view = p.finalView(witnesses, quorum)
+  let items = view.items
   var body = p.checkpointBody
   body["final"] = %items.len
   body["root"] = %stateAt(genesis, items, items.len, witnesses, quorum).stateRoot
   var cites: seq[string]
   var confirms = newJArray()
-  for w in witnesses:
+  for w in view.witnesses:
     if w == witness.keyId: continue
     let h = p.latestCheckpoint(w)
     if h.len == 0: continue
@@ -553,7 +734,7 @@ proc agreedRoot*(p: Peer; witnesses: seq[string]; quorum: int):
   ## The latest state root a quorum of witnesses report alike, with the
   ## number of final records it covers; (0, "") when there is none yet.
   var seen: Table[(int, string), seq[string]]
-  for w in witnesses:
+  for w in p.currentWitnesses(witnesses, quorum):
     if not p.feeds.hasKey(w): continue
     for e in p.feeds[w]:
       if not e.isCheckpoint or not e.body.hasKey("root"): continue
